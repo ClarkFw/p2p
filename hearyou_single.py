@@ -516,7 +516,9 @@ JITTER_MAX = 20          # кадров (1 с) максимум в очеред�
                          # превращается в радиосвязь с запаздыванием
 
 # v2.0.0 «РЕЖИМ ТЕЛЕФОННОЙ ЛИНИИ» — HY-DTX (детектор тишины):
-VAD_RMS = 320            # порог RMS: ниже — тишина, голос не передаём
+VAD_RMS = 50             # порог RMS: ниже — тишина, голос не передаём.
+                         # 320 глушл микрофоны Android в Pydroid (тихий вход),
+                         # из-за чего вместо голоса уходил пульс тишины {"v": 0}
 VAD_HOLD = 0.3           # сколько секунд держать «речь» после всплеска
 DTX_PERIOD = 0.4         # пульс тишины в паузе (с) — кормит сторож связи
 
@@ -1078,12 +1080,14 @@ class _AndroidAudio(_MicBuf):
         # MediaRecorder.AudioSource.MIC на части версий pyjnius падает с
         # «no attribute mNativeMediaRecorder» (jnius разворачивает ВСЕ
         # статические поля класса, включая приватные). Внутренний класс
-        # MediaRecorder$AudioSource это обходит. MIC == 6 (константа Android).
+        # MediaRecorder$AudioSource это обходит. VOICE_COMMUNICATION == 7:
+        # в отличие от MIC (6) не включает агрессивное подавление,
+        # которое глушит голос в VoIP-звонках на части телефонов.
         try:
             AudioSource = autoclass("android.media.MediaRecorder$AudioSource")
-            mic_src = AudioSource.MIC
+            mic_src = AudioSource.VOICE_COMMUNICATION
         except Exception:
-            mic_src = 6   # MediaRecorder.AudioSource.MIC
+            mic_src = 7   # MediaRecorder.AudioSource.VOICE_COMMUNICATION
         ch_in = AudioFormat.CHANNEL_IN_MONO
         ch_out = AudioFormat.CHANNEL_OUT_MONO
         fmt = AudioFormat.ENCODING_PCM_16BIT
@@ -2708,8 +2712,26 @@ class CallMixin:
 
     def _cb_voice(self, pid, value):
         call = self.call
-        if call is None or call.get("key") != pid:
+        if call is None:
             return
+        c_key = str(call.get("key", ""))
+        if c_key != pid:
+            # транспорт может переключиться (P2P <-> MQTT-релей) посреди звонка:
+            # сравниваем через ник, а не через ключ
+            if c_key.startswith("mqtt:"):
+                expected_nick = c_key[5:]
+                actual_nick = self._nick_from_peers(pid)
+                if expected_nick != actual_nick:
+                    return
+            elif str(pid).startswith("mqtt:"):
+                actual_nick = str(pid)[5:]
+                expected_nick = self._nick_from_peers(c_key)
+                if expected_nick != actual_nick:
+                    return
+            else:
+                return
+        print("голос с телефона:", sorted((value or {}).keys()),
+              "b" in (value or {}))
         # любой пакет от пира (в т.ч. keepalive и пульс тишины HY-DTX) —
         # признак живого звонка
         call["last_rx"] = time.time()
