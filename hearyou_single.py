@@ -23,6 +23,7 @@ from hashlib import md5
 import hmac
 import importlib
 import json
+import math
 import os
 import select
 import queue
@@ -1396,6 +1397,40 @@ def icon_button(text, color=ICON_BG, width=None, font=None):
     if font:
         kw["font_size"] = dp(font)
     return RoundButton(text=text, **kw)
+
+
+def gear_button(size=44):
+    """Круглая кнопка настроек: шестерёнка рисуется векторно на canvas.
+
+    Глифа U+2699 нет в Roboto, который бандлит Kivy: на ПК новые версии
+    подставляют системный шрифт, а на Android текстовая версия рисуется
+    пустой — кнопка исчезает. Вектор не зависит от шрифтов."""
+    b = icon_button("", width=size, font=20)
+    b.size_hint_y = None
+    b.height = dp(size)
+    st = []
+
+    def _sync(i, _v=None):
+        for e in st:
+            i.canvas.after.remove(e)
+        del st[:]
+        d = min(i.width, i.height)
+        cx, cy = i.center_x, i.center_y
+        with i.canvas.after:
+            Color(1, 1, 1, 0.9)
+            ring = Line(circle=(cx, cy, d * 0.28), width=dp(1.4))
+            hub = Line(circle=(cx, cy, d * 0.08), width=dp(1.4))
+            teeth = []
+            for k in range(8):
+                a = k * math.pi / 4.0
+                teeth.append(Line(points=[
+                    cx + d * 0.28 * math.cos(a), cy + d * 0.28 * math.sin(a),
+                    cx + d * 0.40 * math.cos(a), cy + d * 0.40 * math.sin(a)],
+                    width=dp(1.4)))
+        st.extend([ring, hub] + teeth)
+
+    b.bind(pos=_sync, size=_sync)
+    return b
 
 
 # ---------------------------------------------------------------- подписи
@@ -3288,9 +3323,7 @@ class DrawerMixin:
         self.drawer_nick.bind(width=lambda i, w_: setattr(
             i, "text_size", (w_, None)))
         arow.add_widget(self.drawer_nick)
-        gear = icon_button("\u2699", width=44, font=20)
-        gear.size_hint_y = None
-        gear.height = dp(44)
+        gear = gear_button()
         gear.bind(on_release=lambda i: self.open_audio_settings())
         arow.add_widget(gear)
         dhead.add_widget(arow)
