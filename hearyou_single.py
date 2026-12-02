@@ -3956,10 +3956,35 @@ class ModalMixin:
         cap.text = "[b]СВЯЗЬ[/b]"
         cap.color = (0.42, 0.48, 0.55, 1)
         try:
-            import sounddevice  # noqa: F401
+            _jni()
+            android = True
         except Exception:
+            android = False
+        if android:
+            # выбор устройств влияет только на _SDAudio (ПК); на телефоне
+            # звонок идёт через системный аудио-движок pyjnius
+            warn = status_label()
+            warn.text = ("На Android звук работает через системный "
+                         "аудио-движок — этот экран применяется только на ПК.")
+            self._show_modal("Настройки", [cap, warn])
+            return
+        try:
+            import sounddevice
+        except ModuleNotFoundError:
             warn = status_label()
             warn.text = "sounddevice не установлен: pip install sounddevice"
+            warn.color = (1.0, 0.42, 0.42, 1)
+            self._show_modal("Настройки", [cap, warn])
+            return
+        except Exception as e:
+            # пакет есть в pip, но не загружается: sounddevice требует
+            # нативную библиотеку PortAudio (libportaudio2)
+            warn = status_label()
+            warn.text = ("sounddevice установлен, но не запускается: "
+                         + repr(e)[:110]
+                         + "\n\nНужна нативная PortAudio: в Pydroid — "
+                           "установи Pydroid repository plugin, затем "
+                           "sounddevice, и перезапусти приложение.")
             warn.color = (1.0, 0.42, 0.42, 1)
             self._show_modal("Настройки", [cap, warn])
             return
