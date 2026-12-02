@@ -48,6 +48,7 @@ from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.uix.widget import Widget
 
@@ -791,8 +792,8 @@ class _SDAudio(_MicBuf):
     v2.0.1: исправлена ошибка «Error querying device -1» — когда в Windows не
     назначено устройство по умолчанию, RawInputStream/RawOutputStream падают
     при попытке открыть «-1». Порядок выбора устройства:
-      1) явные индексы из вывода `python -m sounddevice` (микрофон WDM-KS,
-         динамики MME);
+      1) устройство из настроек (экран «Настройки» → «Связь»); если выбранное
+         устройство занято или не поддерживает 8000 Гц — откат на дефолт;
       2) устройство по умолчанию (для систем, где оно назначено);
       3) перебор всех устройств нужного направления;
       4) микрофон, не умеющий 8000 Гц, открывается на 16000 Гц с локальным
@@ -803,10 +804,22 @@ class _SDAudio(_MicBuf):
     в кадры FRAME без потерь).
     """
 
-    DEVICE_IN = 8        # Микрофон (Realtek HD Audio Mic input), Windows WDM-KS
-    DEVICE_OUT = 1       # Динамики (Realtek High Definiti), MME — лучше всех
-                         # справляется с ресемплингом 8000 Гц
-    DEVICE_OUT_ALT = 4   # Динамики, Windows DirectSound
+    DEVICE_IN = None     # индекс из настроек; None — устройство по умолчанию
+    DEVICE_OUT = None
+
+    @classmethod
+    def apply_settings(cls, config):
+        ad = (config or {}).get("audio_devices") or {}
+
+        def _idx(v):
+            try:
+                v = int(v)
+            except Exception:
+                return None
+            return v if v >= 0 else None
+
+        cls.DEVICE_IN = _idx(ad.get("in", -1))
+        cls.DEVICE_OUT = _idx(ad.get("out", -1))
 
     def __init__(self):
         import sounddevice as sd
@@ -838,45 +851,44 @@ class _SDAudio(_MicBuf):
                    dtype="int16", device=device, callback=cb)
 
     def _open_input(self, sd):
+        scan = self._devices(sd, "in")
         err = None
-        for dev in (self.DEVICE_IN, None):
+        cand = ([self.DEVICE_IN] if self.DEVICE_IN is not None else []) + \
+               [None] + [d for d in scan if d != self.DEVICE_IN]
+        for dev in cand:
             try:
                 return self._mk_stream(sd, sd.RawInputStream, dev, RATE,
                                        self._in_cb, CHUNK)
             except Exception as e:
                 err = e
                 print("Ошибка открытия МИКРОФОНА (устройство %s): %s" % (dev, e))
-        for dev in self._devices(sd, "in"):
-            try:
-                return self._mk_stream(sd, sd.RawInputStream, dev, RATE,
-                                       self._in_cb, CHUNK)
-            except Exception:
-                continue
         # WDM-KS часто не умеет 8000 Гц: открываем 16000 и прореживаем локально
-        try:
-            self._in_rate = RATE * 2
-            print("Микрофон не поддерживает %d Гц — открываю на %d Гц "
-                  "с прореживанием до %d Гц на этой стороне" % (RATE, RATE * 2, RATE))
-            return self._mk_stream(sd, sd.RawInputStream, self.DEVICE_IN,
-                                   self._in_rate, self._in_cb, CHUNK * 2)
-        except Exception as e:
-            raise AudioError("Не удалось открыть микрофон: %s / %s" % (err, e))
+        for dev in ([self.DEVICE_IN] if self.DEVICE_IN is not None else []) + scan:
+            try:
+                self._in_rate = RATE * 2
+                print("Микрофон не поддерживает %d Гц — устройство %s открыто "
+                      "на %d Гц с прореживанием до %d Гц"
+                      % (RATE, dev, RATE * 2, RATE))
+                return self._mk_stream(sd, sd.RawInputStream, dev,
+                                       self._in_rate, self._in_cb, CHUNK * 2)
+            except Exception as e:
+                err = e
+                print("Ошибка открытия МИКРОФОНА на %d Гц (устройство %s): %s"
+                      % (RATE * 2, dev, e))
+        raise AudioError("Не удалось открыть микрофон: %s" % err)
 
     def _open_output(self, sd):
+        scan = self._devices(sd, "out")
         err = None
-        for dev in (self.DEVICE_OUT, self.DEVICE_OUT_ALT, None):
+        cand = ([self.DEVICE_OUT] if self.DEVICE_OUT is not None else []) + \
+               [None] + [d for d in scan if d != self.DEVICE_OUT]
+        for dev in cand:
             try:
                 return self._mk_stream(sd, sd.RawOutputStream, dev, RATE,
                                        self._out_cb, CHUNK)
             except Exception as e:
                 err = e
                 print("Ошибка открытия ДИНАМИКОВ (устройство %s): %s" % (dev, e))
-        for dev in self._devices(sd, "out"):
-            try:
-                return self._mk_stream(sd, sd.RawOutputStream, dev, RATE,
-                                       self._out_cb, CHUNK)
-            except Exception:
-                continue
         raise AudioError("Не удалось открыть динамики: %s" % err)
 
     def _in_cb(self, indata, frames, time_info, status):
@@ -2947,7 +2959,9 @@ class RegScreenMixin:
             return
         be = self.backend
         be.my_nick = nick
-        save_json(CONFIG_PATH, {"nick": nick})
+        cfg_all = load_json(CONFIG_PATH, {})
+        cfg_all["nick"] = nick
+        save_json(CONFIG_PATH, cfg_all)
         self._nick_state = None
         self.set_nick_status("Запускаю сеть…", "ok")
         # сеть могла уже быть готова (стартует при запуске приложения) —
@@ -3274,6 +3288,11 @@ class DrawerMixin:
         self.drawer_nick.bind(width=lambda i, w_: setattr(
             i, "text_size", (w_, None)))
         arow.add_widget(self.drawer_nick)
+        gear = icon_button("\u2699", width=44, font=20)
+        gear.size_hint_y = None
+        gear.height = dp(44)
+        gear.bind(on_release=lambda i: self.open_audio_settings())
+        arow.add_widget(gear)
         dhead.add_widget(arow)
 
         self.drawer_nat = status_label()
@@ -3901,6 +3920,88 @@ class ModalMixin:
         b.bind(on_release=cb)
         return b
 
+    # ------------------------------------------------- настройки аудио
+    def get_audio_device_list(self, direction):
+        # direction: "in" или "out"
+        import sounddevice as sd
+        devices = [("По умолчанию (система)", -1)]
+        try:
+            for i, dev in enumerate(sd.query_devices()):
+                if direction == "in" and dev.get("max_input_channels", 0) > 0:
+                    devices.append((str(dev.get("name", "?")) + " (" + str(i) + ")", i))
+                elif direction == "out" and dev.get("max_output_channels", 0) > 0:
+                    devices.append((str(dev.get("name", "?")) + " (" + str(i) + ")", i))
+        except Exception:
+            pass
+        return devices
+
+    def open_audio_settings(self):
+        if self.call_open:
+            return
+        cap = status_label()
+        cap.text = "[b]СВЯЗЬ[/b]"
+        cap.color = (0.42, 0.48, 0.55, 1)
+        try:
+            import sounddevice  # noqa: F401
+        except Exception:
+            warn = status_label()
+            warn.text = "sounddevice не установлен: pip install sounddevice"
+            warn.color = (1.0, 0.42, 0.42, 1)
+            self._show_modal("Настройки", [cap, warn])
+            return
+        ins = self.get_audio_device_list("in")
+        outs = self.get_audio_device_list("out")
+        self._audio_names_in = [n for n, _ in ins]
+        self._audio_idx_in = [i for _, i in ins]
+        self._audio_names_out = [n for n, _ in outs]
+        self._audio_idx_out = [i for _, i in outs]
+        cfg = load_json(CONFIG_PATH, {})
+        ad = cfg.get("audio_devices") or {}
+
+        def _spinner(names, idxs, cur):
+            txt = names[idxs.index(cur)] if cur in idxs else names[0]
+            return Spinner(values=names, text=txt, size_hint=(1, None),
+                           height=dp(44), font_size=dp(13),
+                           background_color=CARD, color=TXT)
+
+        mic_cap = status_label()
+        mic_cap.text = "Микрофон"
+        spk_cap = status_label()
+        spk_cap.text = "Колонки/наушники"
+        self._audio_spin_in = _spinner(self._audio_names_in,
+                                       self._audio_idx_in,
+                                       int(ad.get("in", -1)))
+        self._audio_spin_out = _spinner(self._audio_names_out,
+                                        self._audio_idx_out,
+                                        int(ad.get("out", -1)))
+        row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        row.add_widget(self._modal_btn("Сохранить", ACCENT_BTN,
+                                       lambda i: self.save_audio_settings()))
+        row.add_widget(self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+                                       lambda i: self.close_modal()))
+        self._show_modal("Настройки", [cap, mic_cap, self._audio_spin_in,
+                                       spk_cap, self._audio_spin_out, row])
+
+    def save_audio_settings(self):
+        def _pick(names, idxs, sp):
+            try:
+                return idxs[names.index(sp.text)]
+            except Exception:
+                return -1
+        cfg = load_json(CONFIG_PATH, {})
+        cfg["audio_devices"] = {
+            "in": _pick(self._audio_names_in, self._audio_idx_in,
+                        self._audio_spin_in),
+            "out": _pick(self._audio_names_out, self._audio_idx_out,
+                         self._audio_spin_out),
+        }
+        save_json(CONFIG_PATH, cfg)
+        _SDAudio.apply_settings(cfg)
+        self.close_modal()
+        if self.backend.call is not None:
+            self.set_conn("Новые аудиоустройства применятся к следующему звонку",
+                          "warn")
+
     # ---------------------------------------------------------------- новый чат
     def open_new_chat(self):
         if self.call_open:
@@ -4049,6 +4150,9 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
         self._call_lvl_w = 0.0
 
         cfg = load_json(CONFIG_PATH, {})
+        if not isinstance(cfg.get("audio_devices"), dict):
+            cfg["audio_devices"] = {"in": -1, "out": -1}
+        _SDAudio.apply_settings(cfg)
         nick = str(cfg.get("nick") or "")
         self._auto_login = bool(NICK_RE.match(nick))
 
