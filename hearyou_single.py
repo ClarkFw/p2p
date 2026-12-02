@@ -786,32 +786,110 @@ class _MicBuf:
 # ---------------------------------------------------------------- ПК: sounddevice
 
 class _SDAudio(_MicBuf):
-    """ПК: sounddevice в callback-режиме.
+    """ПК: sounddevice в callback-режиме с жёсткой привязкой к устройствам.
 
+    v2.0.1: исправлена ошибка «Error querying device -1» — когда в Windows не
+    назначено устройство по умолчанию, RawInputStream/RawOutputStream падают
+    при попытке открыть «-1». Порядок выбора устройства:
+      1) явные индексы из вывода `python -m sounddevice` (микрофон WDM-KS,
+         динамики MME);
+      2) устройство по умолчанию (для систем, где оно назначено);
+      3) перебор всех устройств нужного направления;
+      4) микрофон, не умеющий 8000 Гц, открывается на 16000 Гц с локальным
+         прореживанием до 8000 — протокол и второй абонент не меняются.
     v1.9.0: колбэки PortAudio НИКОГДА не блокируются и не ходят в Python-
     очереди с ожиданием — захват сам складывает данные, воспроизведение
-    само забирает из _VoiceOut (ровно столько байт, сколько просит драйвер).
-    На Windows размер блока колбэка гуляет (240/480/512 фреймов вместо 400)
-    — это больше не проблема: pull(need) добирает ровно need байт, вход
-    переклеивается в кадры FRAME без потерь."""
+    само забирает из _VoiceOut (pull(need) переклеивает произвольные блоки
+    в кадры FRAME без потерь).
+    """
+
+    DEVICE_IN = 8        # Микрофон (Realtek HD Audio Mic input), Windows WDM-KS
+    DEVICE_OUT = 1       # Динамики (Realtek High Definiti), MME — лучше всех
+                         # справляется с ресемплингом 8000 Гц
+    DEVICE_OUT_ALT = 4   # Динамики, Windows DirectSound
 
     def __init__(self):
         import sounddevice as sd
         _MicBuf.__init__(self)
         self._out = _VoiceOut()
         self.diag = self._out.diag
-        self._in = sd.RawInputStream(samplerate=RATE, blocksize=CHUNK,
-                                     channels=1, dtype="int16",
-                                     callback=self._in_cb)
-        self._out_s = sd.RawOutputStream(samplerate=RATE, blocksize=CHUNK,
-                                         channels=1, dtype="int16",
-                                         callback=self._out_cb)
+        self._in_rate = RATE
+        self._in = self._open_input(sd)
+        self._out_s = self._open_output(sd)
         self._in.start()
         self._out_s.start()
 
+    @staticmethod
+    def _devices(sd, direction):
+        out = []
+        try:
+            for i, info in enumerate(sd.query_devices()):
+                if direction == "in" and info.get("max_input_channels", 0) > 0:
+                    out.append(i)
+                elif direction == "out" and info.get("max_output_channels", 0) > 0:
+                    out.append(i)
+        except Exception:
+            pass
+        return out
+
+    @staticmethod
+    def _mk_stream(sd, cls, device, rate, cb, blocksize):
+        return cls(samplerate=rate, blocksize=blocksize, channels=1,
+                   dtype="int16", device=device, callback=cb)
+
+    def _open_input(self, sd):
+        err = None
+        for dev in (self.DEVICE_IN, None):
+            try:
+                return self._mk_stream(sd, sd.RawInputStream, dev, RATE,
+                                       self._in_cb, CHUNK)
+            except Exception as e:
+                err = e
+                print("Ошибка открытия МИКРОФОНА (устройство %s): %s" % (dev, e))
+        for dev in self._devices(sd, "in"):
+            try:
+                return self._mk_stream(sd, sd.RawInputStream, dev, RATE,
+                                       self._in_cb, CHUNK)
+            except Exception:
+                continue
+        # WDM-KS часто не умеет 8000 Гц: открываем 16000 и прореживаем локально
+        try:
+            self._in_rate = RATE * 2
+            print("Микрофон не поддерживает %d Гц — открываю на %d Гц "
+                  "с прореживанием до %d Гц на этой стороне" % (RATE, RATE * 2, RATE))
+            return self._mk_stream(sd, sd.RawInputStream, self.DEVICE_IN,
+                                   self._in_rate, self._in_cb, CHUNK * 2)
+        except Exception as e:
+            raise AudioError("Не удалось открыть микрофон: %s / %s" % (err, e))
+
+    def _open_output(self, sd):
+        err = None
+        for dev in (self.DEVICE_OUT, self.DEVICE_OUT_ALT, None):
+            try:
+                return self._mk_stream(sd, sd.RawOutputStream, dev, RATE,
+                                       self._out_cb, CHUNK)
+            except Exception as e:
+                err = e
+                print("Ошибка открытия ДИНАМИКОВ (устройство %s): %s" % (dev, e))
+        for dev in self._devices(sd, "out"):
+            try:
+                return self._mk_stream(sd, sd.RawOutputStream, dev, RATE,
+                                       self._out_cb, CHUNK)
+            except Exception:
+                continue
+        raise AudioError("Не удалось открыть динамики: %s" % err)
+
     def _in_cb(self, indata, frames, time_info, status):
-        if frames > 0:
-            self._push_in(bytes(indata))
+        if frames <= 0:
+            return
+        raw = bytes(indata)
+        if self._in_rate != RATE:
+            n = len(raw) // 2
+            smp = struct.unpack("<%dh" % n, raw)
+            down = array.array("h", [(smp[i] + smp[i + 1]) // 2
+                                     for i in range(0, n - 1, 2)])
+            raw = down.tobytes()
+        self._push_in(raw)
 
     def _out_cb(self, outdata, frames, time_info, status):
         outdata[:] = self._out.pull(frames * 2)
@@ -826,7 +904,6 @@ class _SDAudio(_MicBuf):
                 s.close()
             except Exception:
                 pass
-
 
 # ---------------------------------------------------------------- Android: pyjnius
 
