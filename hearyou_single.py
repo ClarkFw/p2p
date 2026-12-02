@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 
 from kivy.animation import Animation
 from kivy.app import App
@@ -486,119 +487,6 @@ def trim_history(messages):
 # ЗВУК: захват/воспроизведение + µ-law
 # ----------------------------------------------------------------------
 # -*- coding: utf-8 -*-
-# HEARYOU v1.9.0 — звук для звонков: захват/воспроизведение + µ-law кодек.
-#
-#   ПК:      pip install sounddevice
-#   Android: pyjnius уже есть в Pydroid 3; дай Pydroid доступ к микрофону
-#            в настройках Android.
-#
-# ГЛАВНОЕ ИЗМЕНЕНИЕ v1.9.0 («как по телефону, без прерываний»):
-# воспроизведение больше НИКОГДА не останавливается и не ждёт сеть.
-# Есть непрерывный выход (_VoiceOut):
-#   • сеть кладёт голос в очередь (push), плеер тянет кадры строго по такту;
-#   • если кадр не успел прибыть — НЕ тишина и НЕ пауза, а PLC: последний
-#     кадр повторяется с затуханием (до 4 кадров = 200 мс), потом мягкая
-#     тишина; слух воспринимает это как «шум ветка», а не как провал;
-#   • джиттер-буфер АДАПТИВНЫЙ: после каждого провала запас растёт
-#     (+2 кадра, до 3 с), после ~20 с ровной сети — уменьшается на кадр
-#     (до 300 мс), чтобы задержка не разгонялась бесконечно;
-#   • захват тоже непрерывный (callback на ПК, фоновый поток на Android),
-#     read() выдаёт ровно один кадр 50 мс — такт отправки не плавает.
-
-
-RATE = 8000              # Гц, моно
-CHUNK = 400              # сэмплов в чанке = 50 мс
-BYTES_PER_CHUNK = CHUNK * 2
-FRAME = BYTES_PER_CHUNK  # кадр звука в БАЙТАХ: 800 байт = 400 сэмплов = 50 мс
-
-JITTER_PRIME = 10        # кадров (500 мс) до старта звука — запас под TCP-«пилу»
-JITTER_MAX = 20          # кадров (1 с) максимум в очереди: больше — разговор
-                         # превращается в радиосвязь с запаздыванием
-
-# v2.0.0 «РЕЖИМ ТЕЛЕФОННОЙ ЛИНИИ» — HY-DTX (детектор тишины):
-VAD_RMS = 50             # порог RMS: ниже — тишина, голос не передаём.
-                         # 320 глушл микрофоны Android в Pydroid (тихий вход),
-                         # из-за чего вместо голоса уходил пульс тишины {"v": 0}
-VAD_HOLD = 0.3           # сколько секунд держать «речь» после всплеска
-DTX_PERIOD = 0.4         # пульс тишины в паузе (с) — кормит сторож связи
-
-
-class AudioError(Exception):
-    pass
-
-
-# ---------------------------------------------------------------- µ-law кодек
-
-_ULAW_BIAS = 0x84
-_ULAW_CLIP = 32635
-
-
-def _ulaw_single(s):
-    """один сэмпл int16 → один байт µ-law."""
-    if s < 0:
-        sign = 0x80
-        s = -s
-    else:
-        sign = 0
-    if s > _ULAW_CLIP:
-        s = _ULAW_CLIP
-    s += _ULAW_BIAS
-    exp = 7
-    mask = 0x4000
-    while exp > 0 and not (s & mask):
-        exp -= 1
-        mask >>= 1
-    mant = (s >> (exp + 3)) & 0x0F
-    return ~(sign | (exp << 4) | mant) & 0xFF
-
-
-_ULAW_ENC16 = None   # ленивая таблица 65536: беззнаковое представление -> байт µ-law
-
-
-def ulaw_encode(pcm):
-    """bytes int16 LE → bytes µ-law (в 2 раза короче).
-
-    Таблица 65536 значений + struct.unpack + map: кодирование чанка ~0.05 мс."""
-    global _ULAW_ENC16
-    t = _ULAW_ENC16
-    if t is None:
-        t = bytearray(65536)
-        for u in range(65536):
-            t[u] = _ulaw_single(u - 65536 if u > 32767 else u)
-        _ULAW_ENC16 = t
-    n = len(pcm) // 2
-    if not n:
-        return b""
-    return bytes(map(t.__getitem__, struct.unpack("<%dH" % n, pcm[:2 * n])))
-
-
-def _build_ulaw_table():
-    table = []
-    for i in range(256):
-        u = ~i & 0xFF
-        t = ((u & 0x0F) << 3) + 0x84
-        t <<= (u & 0x70) >> 4
-        if u & 0x80:
-            t = 0x84 - t
-        else:
-            t = t - 0x84
-        table.append(max(-32768, min(32767, t)))
-    return table
-
-
-_ULAW_TABLE = _build_ulaw_table()
-
-
-def ulaw_decode(data):
-    """bytes µ-law → bytes int16 LE (bulk через array('h'), без цикла)."""
-    if not data:
-        return b""
-    out = array.array("h", map(_ULAW_TABLE.__getitem__, data))
-    if sys.byteorder == "big":
-        out.byteswap()
-    return out.tobytes()
-
-
 def _fade(pcm, n):
     """повтор кадра с затуханием 0.8^n (packet loss concealment)."""
     if n <= 1:
@@ -611,12 +499,35 @@ def _fade(pcm, n):
     return out.tobytes()
 
 
+def _up2(pcm):
+    """интерполяция x2 (дублирование сэмплов): 8000 -> 16000 Гц (Android)."""
+    n = len(pcm) // 2
+    if not n:
+        return pcm
+    smp = struct.unpack("<%dh" % n, pcm)
+    out = []
+    for v in smp:
+        out.append(v)
+        out.append(v)
+    return struct.pack("<%dh" % (n * 2), *out)
+
+
+def _down2(pcm):
+    """децимация x2 (усреднение пар): 16000 -> 8000 Гц (Android)."""
+    n = len(pcm) // 2
+    if n < 2:
+        return pcm
+    smp = struct.unpack("<%dh" % n, pcm)
+    out = [(smp[i] + smp[i + 1]) // 2 for i in range(0, n - 1, 2)]
+    return struct.pack("<%dh" % len(out), *out)
+
+
 # ------------------------------------------------- v2.0.0: HY-DTX / HY-FEC
 
 def _rms_int16(pcm):
     """v2.0.0: RMS int16-сигнала — детектор тишины (VAD) для HY-DTX.
 
-    Чистый Python без numpy: 400-800 сэмплов на такт, стоимость < 0.05 мс."""
+    Чистый Python без numpy: 320-1280 сэмплов на такт, стоимость < 0.05 мс."""
     n = len(pcm) // 2
     if not n:
         return 0
@@ -630,7 +541,7 @@ def voice_rx_plan(rx_seq, value):
     """v2.0.0: план воспроизведения одного входящего голосового пакета.
 
     Возвращает (new_seq, blobs):
-      blobs — список µ-law-паков В ПРАВИЛЬНОМ ПОРЯДКЕ: сначала кадры
+      blobs — список PCM-кадров В ПРАВИЛЬНОМ ПОРЯДКЕ: сначала кадры
       потерянного такта, восстановленные из FEC-копии "p" (HY-FEC), потом
       текущие кадры "b". Пусто/None — играть нечего (пульс тишины HY-DTX,
       дубликат QoS1, устаревший пакет после переподключения).
@@ -729,7 +640,7 @@ class _VoiceOut:
         self.diag["target"] = self.target
         if self._plc < 4:
             f = _fade(self._last, self._plc + 1)
-            self.diag["plc_ms"] += 50
+            self.diag["plc_ms"] += 20
             self._plc += 1
             return f
         return b"\x00" * FRAME
@@ -746,7 +657,7 @@ class _VoiceOut:
 
 class _MicBuf:
     """Вход: сырые блоки захвата (переменной длины) → read() выдаёт РОВНО
-    один кадр FRAME (50 мс). Хвост кадра хранится до следующего вызова —
+    один кадр FRAME (20 мс). Хвост кадра хранится до следующего вызова —
     данные capture'а никогда не выбрасываются посередине.
     read() ждёт не дольше 1 с, затем подставляет тишину: такт отправки
     (_mic_loop) не ломается даже если захват на мгновение замолчал."""
@@ -795,11 +706,9 @@ class _SDAudio(_MicBuf):
     назначено устройство по умолчанию, RawInputStream/RawOutputStream падают
     при попытке открыть «-1». Порядок выбора устройства:
       1) устройство из настроек (экран «Настройки» → «Связь»); если выбранное
-         устройство занято или не поддерживает 8000 Гц — откат на дефолт;
+         устройство занято или не поддерживает 16000 Гц — откат на дефолт;
       2) устройство по умолчанию (для систем, где оно назначено);
-      3) перебор всех устройств нужного направления;
-      4) микрофон, не умеющий 8000 Гц, открывается на 16000 Гц с локальным
-         прореживанием до 8000 — протокол и второй абонент не меняются.
+      3) перебор всех устройств нужного направления.
     v1.9.0: колбэки PortAudio НИКОГДА не блокируются и не ходят в Python-
     очереди с ожиданием — захват сам складывает данные, воспроизведение
     само забирает из _VoiceOut (pull(need) переклеивает произвольные блоки
@@ -828,7 +737,6 @@ class _SDAudio(_MicBuf):
         _MicBuf.__init__(self)
         self._out = _VoiceOut()
         self.diag = self._out.diag
-        self._in_rate = RATE
         self._in = self._open_input(sd)
         self._out_s = self._open_output(sd)
         self._in.start()
@@ -864,19 +772,6 @@ class _SDAudio(_MicBuf):
             except Exception as e:
                 err = e
                 print("Ошибка открытия МИКРОФОНА (устройство %s): %s" % (dev, e))
-        # WDM-KS часто не умеет 8000 Гц: открываем 16000 и прореживаем локально
-        for dev in ([self.DEVICE_IN] if self.DEVICE_IN is not None else []) + scan:
-            try:
-                self._in_rate = RATE * 2
-                print("Микрофон не поддерживает %d Гц — устройство %s открыто "
-                      "на %d Гц с прореживанием до %d Гц"
-                      % (RATE, dev, RATE * 2, RATE))
-                return self._mk_stream(sd, sd.RawInputStream, dev,
-                                       self._in_rate, self._in_cb, CHUNK * 2)
-            except Exception as e:
-                err = e
-                print("Ошибка открытия МИКРОФОНА на %d Гц (устройство %s): %s"
-                      % (RATE * 2, dev, e))
         raise AudioError("Не удалось открыть микрофон: %s" % err)
 
     def _open_output(self, sd):
@@ -894,16 +789,8 @@ class _SDAudio(_MicBuf):
         raise AudioError("Не удалось открыть динамики: %s" % err)
 
     def _in_cb(self, indata, frames, time_info, status):
-        if frames <= 0:
-            return
-        raw = bytes(indata)
-        if self._in_rate != RATE:
-            n = len(raw) // 2
-            smp = struct.unpack("<%dh" % n, raw)
-            down = array.array("h", [(smp[i] + smp[i + 1]) // 2
-                                     for i in range(0, n - 1, 2)])
-            raw = down.tobytes()
-        self._push_in(raw)
+        if frames > 0:
+            self._push_in(bytes(indata))
 
     def _out_cb(self, outdata, frames, time_info, status):
         outdata[:] = self._out.pull(frames * 2)
@@ -1060,7 +947,7 @@ class _AndroidAudio(_MicBuf):
     подключит микрофон, как только пользователь нажмёт «Разрешить».
 
     v1.9.0: воспроизведение — НЕПРЕРЫВНЫЙ поток. Отдельный поток тянет из
-    _VoiceOut ровно по кадру 50 мс и пишет в AudioTrack (режим стриминга,
+    _VoiceOut ровно по кадру 20 мс и пишет в AudioTrack (режим стриминга,
     write() сам держит такт). Поток НИКОГДА не останавливается и не копится
     заново: если сеть задержала кадры — PLC внутри _VoiceOut маскирует провал,
     и звук не «проваливается» после каждой паузы."""
@@ -1092,7 +979,18 @@ class _AndroidAudio(_MicBuf):
         ch_out = AudioFormat.CHANNEL_OUT_MONO
         fmt = AudioFormat.ENCODING_PCM_16BIT
         # --- вывод (критично: без него не услышим собеседника) ---
-        min_out = AudioTrack.getMinBufferSize(RATE, ch_out, fmt)
+        # HD Voice: пробуем 16000 Гц; старые устройства открываем на 8000 Гц
+        # с интерполяцией x2 в _play_loop — протокол и второй абонент не меняются.
+        self._out_rate = RATE
+        min_out = 0
+        for r in (RATE, RATE // 2):
+            try:
+                min_out = AudioTrack.getMinBufferSize(r, ch_out, fmt)
+            except Exception:
+                min_out = 0
+            if min_out > 0:
+                self._out_rate = r
+                break
         if min_out <= 0:
             raise AudioError("Android: аудиовыход недоступен (minBufferSize)")
         # STREAM_MUSIC=3 — громкость медиа (STREAM_VOICE_CALL часто на нуле).
@@ -1101,7 +999,7 @@ class _AndroidAudio(_MicBuf):
         track = None
         for buf in (max(min_out, FRAME * 4), min_out * 4):
             try:
-                t = AudioTrack(3, RATE, ch_out, fmt, buf, 1)
+                t = AudioTrack(3, self._out_rate, ch_out, fmt, buf, 1)
             except Exception:
                 continue
             if t.getState() == 1:   # STATE_INITIALIZED
@@ -1124,7 +1022,7 @@ class _AndroidAudio(_MicBuf):
                 pass
         ok_out = True
         try:
-            # короткий пробный кадр (50 мс тишины = 800 байт): в буфер
+            # короткий пробный кадр (20 мс тишины = 640 байт): в буфер
             # >= 3200 байт помещается без блокировки; если write вернул
             # ошибку — вывод действительно мёртв
             probe = bytes(FRAME)
@@ -1137,11 +1035,20 @@ class _AndroidAudio(_MicBuf):
             raise AudioError("Android: вывод звука не работает (write)")
         # --- захват микрофона (не критичен: попробуем ещё раз позже) ---
         self._rec = None
+        self._in_rate = RATE
         try:
-            min_in = AudioRecord.getMinBufferSize(RATE, ch_in, fmt)
+            min_in = 0
+            for r in (RATE, RATE // 2):
+                try:
+                    min_in = AudioRecord.getMinBufferSize(r, ch_in, fmt)
+                except Exception:
+                    min_in = 0
+                if min_in > 0:
+                    self._in_rate = r
+                    break
             if min_in <= 0:
                 raise AudioError("minBufferSize <= 0")
-            rec = AudioRecord(mic_src, RATE, ch_in,
+            rec = AudioRecord(mic_src, self._in_rate, ch_in,
                               fmt, max(min_in, FRAME * 4))
             if rec.getState() != 1:   # STATE_UNINITIALIZED
                 raise AudioError("AudioRecord не инициализирован "
@@ -1161,11 +1068,13 @@ class _AndroidAudio(_MicBuf):
         threading.Thread(target=self._play_loop, daemon=True).start()
 
     def _capture_loop(self):
-        # читаем ровно FRAME байт (400 сэмплов = 50 мс) за раз: read() у
-        # AudioRecord считает БАЙТЫ, и кадр отправки теперь совпадает с кадром
-        # захвата — без «полускоростного» голоса и лишней переклейки
+        # читаем ровно один кадр 20 мс за раз: read() у AudioRecord считает
+        # БАЙТЫ, и кадр отправки совпадает с кадром захвата — без
+        # «полускоростного» голоса и лишней переклейки.
+        # Если запись открыта на 8000 Гц — читаем вдвое меньше байт (те же
+        # 20 мс) и интерполируем x2 до 16000 Гц (_up2).
         jb = self._jb
-        n = FRAME
+        n = FRAME if self._in_rate == RATE else FRAME // 2
         buf = jb.make(n)
         while self._run:
             try:
@@ -1177,7 +1086,10 @@ class _AndroidAudio(_MicBuf):
                 time.sleep(0.01)
                 continue
             try:
-                self._push_in(jb.captured(buf, got))
+                raw = jb.captured(buf, got)
+                if self._in_rate != RATE:
+                    raw = _up2(raw)
+                self._push_in(raw)
             except Exception:
                 time.sleep(0.01)
 
@@ -1185,12 +1097,15 @@ class _AndroidAudio(_MicBuf):
         # НЕПРЕРЫВНОЕ воспроизведение: тянем из _VoiceOut кадр за кадром.
         # pull() мгновенно выдаёт либо реальный кадр, либо PLC/тишину, поэтому
         # поток никогда не ждёт сеть; write() в стриминговом AudioTrack сам
-        # держит такт 50 мс, упираясь в свой внутренний буфер.
+        # держит такт 20 мс, упираясь в свой внутренний буфер.
+        # Если трек открыт на 8000 Гц — децимируем x2 (_down2) перед write().
         jb = self._jb
         while self._run:
             try:
                 pcm = self._out.pull(FRAME)
-                self._track.write(jb.playable(pcm), 0, FRAME)
+                if self._out_rate != RATE:
+                    pcm = _down2(pcm)
+                self._track.write(jb.playable(pcm), 0, len(pcm))
             except Exception:
                 time.sleep(0.02)
 
@@ -2598,12 +2513,7 @@ class CallMixin:
                     chunks.append(extra)
                 n_chunks = len(chunks)
                 if not call.get("mute"):
-                    t0 = time.time()
                     joined = b"".join(chunks)
-                    enc = ulaw_encode(joined)
-                    enc_ms = (time.time() - t0) * 1000.0
-                    if enc_ms > d.get("enc_ms_max", 0.0):
-                        d["enc_ms_max"] = round(enc_ms, 2)
                     # --- HY-DTX: говорим или тишина? ---
                     rms = _rms_int16(joined)
                     hold = now < call.get("vad_until", 0.0)
@@ -2613,8 +2523,15 @@ class CallMixin:
                         # --- HY-FEC: текущий такт + копия предыдущего ---
                         seq = call.setdefault("tx_seq", 0)
                         call["tx_seq"] = seq + 1
-                        pkt = {"s": seq,
-                               "b": base64.b64encode(enc).decode("ascii")}
+                        if call["key"].startswith("mqtt:"):
+                            # HD Voice: сырой 16 кГц PCM (~43 КБ/с base64)
+                            # душит публичный брокер — сжимаем zlib (level=1).
+                            pkt = {"s": seq, "z": 1,
+                                   "b": base64.b64encode(
+                                       zlib.compress(joined, 1)).decode("ascii")}
+                        else:
+                            pkt = {"s": seq,
+                                   "b": base64.b64encode(joined).decode("ascii")}
                         # HY-FEC только для прямого P2P: в TCP (MQTT) пакеты не
                         # теряются и идут по порядку, а копия удваивает пакет
                         # и забивает публичный брокер.
@@ -2742,6 +2659,7 @@ class CallMixin:
             return
         # v2.0.0: порядок кадров, FEC-восстановление и дедупликацию QoS1
         # считает чистая функция voice_rx_plan (проверяется тестами)
+        z_pcm = bool((value or {}).get("z"))   # HD Voice: MQTT-кадры сжаты zlib
         new_seq, blobs = voice_rx_plan(call.get("rx_seq", -1), value)
         call["rx_seq"] = new_seq
         if not blobs:
@@ -2754,7 +2672,9 @@ class CallMixin:
                 d["fec_recovered"] = d.get("fec_recovered", 0) + 1
             for bl in blobs:
                 if bl:
-                    audio.play(ulaw_decode(bl))
+                    if z_pcm:
+                        bl = zlib.decompress(bl)
+                    audio.play(bl)   # bl — уже сырой PCM int16 (HD Voice)
         except Exception:
             pass
 
@@ -3858,8 +3778,8 @@ class CallUiMixin:
         s = int(time.time() - call["started"])
         if self.call_timer is not None:
             self.call_timer.text = "%02d:%02d" % (s // 60, s % 60)
-        # v2.0.0 HY-БАР: сколько кадров (по 50 мс) ждёт в джиттер-буфере.
-        # Зелёный >= 6 кадров (300 мс), жёлтый >= 2, красный — бак пуст.
+        # v2.0.0 HY-БАР: сколько кадров (по 20 мс) ждёт в джиттер-буфере.
+        # Зелёный >= 15 кадров (300 мс), жёлтый >= 8, красный — бак пуст.
         fr = getattr(self, "_call_lvl", None)
         if fr is not None:
             audio = call.get("audio")
@@ -3869,10 +3789,10 @@ class CallUiMixin:
                 if oq is not None:
                     depth = len(oq) + len(getattr(audio, "_residual",
                                                   b"")) // FRAME
-            self._call_lvl_frac = max(0.0, min(1.0, depth / 12.0))
-            if depth >= 6:
+            self._call_lvl_frac = max(0.0, min(1.0, depth / 25.0))
+            if depth >= 15:
                 self._call_lvl_col.rgba = (0.30, 0.80, 0.49, 1)
-            elif depth >= 2:
+            elif depth >= 8:
                 self._call_lvl_col.rgba = (0.94, 0.71, 0.16, 1)
             else:
                 self._call_lvl_col.rgba = (1.0, 0.42, 0.42, 1)
