@@ -23,7 +23,6 @@ from hashlib import md5
 import hmac
 import importlib
 import json
-import math
 import os
 import select
 import queue
@@ -39,7 +38,7 @@ from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
+from kivy.graphics import Color, Ellipse, Rectangle, RoundedRectangle
 from kivy.metrics import dp
 from kivy.properties import ListProperty
 from kivy.uix.anchorlayout import AnchorLayout
@@ -1400,36 +1399,12 @@ def icon_button(text, color=ICON_BG, width=None, font=None):
 
 
 def gear_button(size=44):
-    """Круглая кнопка настроек: шестерёнка рисуется векторно на canvas.
-
-    Глифа U+2699 нет в Roboto, который бандлит Kivy: на ПК новые версии
-    подставляют системный шрифт, а на Android текстовая версия рисуется
-    пустой — кнопка исчезает. Вектор не зависит от шрифтов."""
-    b = icon_button("", width=size, font=20)
+    """Круглая кнопка настроек. Текст надежнее кастомных линий на Android:
+    векторный рендер через Line в Pydroid 3 не отрисовывается, а «...»
+    гарантированно есть в любом шрифте."""
+    b = icon_button("...", width=size, font=20)
     b.size_hint_y = None
     b.height = dp(size)
-    st = []
-
-    def _sync(i, _v=None):
-        for e in st:
-            i.canvas.after.remove(e)
-        del st[:]
-        d = min(i.width, i.height)
-        cx, cy = i.center_x, i.center_y
-        with i.canvas.after:
-            Color(1, 1, 1, 0.9)
-            ring = Line(circle=(cx, cy, d * 0.28), width=dp(1.4))
-            hub = Line(circle=(cx, cy, d * 0.08), width=dp(1.4))
-            teeth = []
-            for k in range(8):
-                a = k * math.pi / 4.0
-                teeth.append(Line(points=[
-                    cx + d * 0.28 * math.cos(a), cy + d * 0.28 * math.sin(a),
-                    cx + d * 0.40 * math.cos(a), cy + d * 0.40 * math.sin(a)],
-                    width=dp(1.4)))
-        st.extend([ring, hub] + teeth)
-
-    b.bind(pos=_sync, size=_sync)
     return b
 
 
@@ -3323,9 +3298,6 @@ class DrawerMixin:
         self.drawer_nick.bind(width=lambda i, w_: setattr(
             i, "text_size", (w_, None)))
         arow.add_widget(self.drawer_nick)
-        gear = gear_button()
-        gear.bind(on_release=lambda i: self.open_audio_settings())
-        arow.add_widget(gear)
         dhead.add_widget(arow)
 
         self.drawer_nat = status_label()
@@ -3335,6 +3307,15 @@ class DrawerMixin:
         brand.text = "[color=" + MUTED + "]HEARYOU v" + VERSION + "[/color]"
         dhead.add_widget(brand)
         d.add_widget(dhead)
+
+        set_row = BoxLayout(size_hint=(1, None), height=dp(44), spacing=dp(10))
+        gear = gear_button()
+        gear.bind(on_release=lambda i: self.open_audio_settings())
+        set_row.add_widget(gear)
+        set_cap = status_label()
+        set_cap.text = "[b]Настройки связи[/b]"
+        set_row.add_widget(set_cap)
+        d.add_widget(set_row)
 
         addr_btn = styled_button("Скопировать мой адрес",
                                  (0.24, 0.28, 0.34, 1),
