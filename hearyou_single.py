@@ -1,0 +1,4045 @@
+# -*- coding: utf-8 -*-
+# HEARYOU v2.0.0 — МОНОФАЙЛ для Pydroid 3 (и ПК).
+# v2.0.0 «РЕЖИМ ТЕЛЕФОННОЙ ЛИНИИ»: голос БЕЗ прерываний, как в звонке по
+# номеру телефона. Четыре технологии:
+#   1. HY-FEC  — каждый пакет несёт копию кадров предыдущего: потеря пакета
+#                восстанавливается у пира беззвучно (дыры в звуке нет).
+#   2. HY-DTX  — детектор тишины (VAD): в паузах голос не передаётся, только
+#                пульс 0.4 с. Трафик в паузах падает ~в 10 раз — публичные
+#                брокеры перестают душить поток.
+#   3. HY-FAST — переподключение к ретранслятору 1 с вместо 3 с.
+#   4. HY-БАР  — индикатор «запаса связи» в карточке звонка: сколько звука
+#                лежит в джиттер-буфере (пока бар зелёный, краткие сбои сети
+#                не слышны вовсе).
+# Весь проект в одном файле: сеть (librats + MQTT-ретранслятор), звонки,
+# интерфейс Kivy. На Pydroid 3 просто открой этот файл и нажми ▶.
+# На ПК тоже можно запускать напрямую. Ошибки пишутся в ~/hearyou_error.txt.
+
+import array
+import base64
+import collections
+import hashlib
+from hashlib import md5
+import hmac
+import importlib
+import json
+import os
+import select
+import queue
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+import traceback
+
+from kivy.animation import Animation
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.graphics import Color, Ellipse, Rectangle, RoundedRectangle
+from kivy.metrics import dp
+from kivy.properties import ListProperty
+from kivy.uix.anchorlayout import AnchorLayout
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.label import Label
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.textinput import TextInput
+from kivy.uix.widget import Widget
+
+
+# ----------------------------------------------------------------------
+# КОНСТАНТЫ И УТИЛИТЫ
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — общие константы, пути и утилиты. Обновляется редко.
+
+
+VERSION = "2.0.0"
+
+PROTO = "hearyou/v1"
+NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
+BASE_PORT = 48160
+IP_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+HUNT_TIMEOUT = 300.0
+HUNT_POLL = 2.0
+HUNT_DIAL_EVERY = 15.0
+DEDUPE_SEC = 120.0
+ADDR_RE = re.compile(r"^([A-Za-z0-9._-]+):(\d{1,5})$")
+
+HOME = os.path.expanduser("~")
+CONFIG_PATH = os.path.join(HOME, "hearyou.json")
+PEERS_PATH = os.path.join(HOME, "hearyou_peers.json")
+HISTORY_PATH = os.path.join(HOME, "hearyou_history.json")
+IDENT_DIR = os.path.join(HOME, ".hearyou_id")
+
+ACCENT = (0.20, 0.56, 0.93, 1.0)
+OK = "#4dd07a"
+BAD = "#ff6b6b"
+WARN = "#f0b429"
+MUTED = "#7f91a4"
+FG = "#e8edf2"
+
+
+# ---------------------------------------------------------------- утилиты
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fp:
+            return json.load(fp)
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def esc(text):
+    return (str(text).replace("&", "&amp;")
+            .replace("[", "&bl;").replace("]", "&br;"))
+
+
+# Kivy без emoji-шрифта: квадраты вместо эмодзи. Заменяем частые на текстовые
+# смайлы, остальные убираем, чтобы вместо них не рисовались пустые квадраты.
+_EMOJI_MAP = {
+    "\U0001F600": ":-)", "\U0001F601": ":-D", "\U0001F602": ":-D",
+    "\U0001F603": ":-)", "\U0001F604": ":-)", "\U0001F605": ":-)",
+    "\U0001F606": ":-D", "\U0001F609": ";-)", "\U0001F60A": ":-)",
+    "\U0001F60C": ":-)", "\U0001F60D": "<3", "\U0001F60F": ":-)",
+    "\U0001F612": ":-|", "\U0001F614": ":-(", "\U0001F618": ":-*",
+    "\U0001F621": ">:-( ", "\U0001F622": ":'(", "\U0001F625": ":-(",
+    "\U0001F62D": ":'(", "\U0001F632": ":-O", "\U0001F634": "zZZ",
+    "\U0001F60E": "8-)", "\U0001F44D": "+1", "\U0001F44E": "-1",
+    "\U0001F44B": "hi", "\U0001F64F": "+1", "\u2764": "<3",
+}
+
+
+def clean_text(text):
+    if not text:
+        return text
+    out = []
+    for ch in text:
+        rep = _EMOJI_MAP.get(ch)
+        if rep is not None:
+            out.append(rep)
+            continue
+        o = ord(ch)
+        if (0x1F000 <= o <= 0x1FAFF or 0x2600 <= o <= 0x27BF
+                or 0x2B00 <= o <= 0x2BFF
+                or o in (0xFE0F, 0x200D, 0x20E3)):
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def short_id(pid):
+    return pid[:8] if pid else ""
+
+
+def short_path(path):
+    if os.name != "nt":
+        return path
+    try:
+        os.makedirs(path, exist_ok=True)
+        import ctypes
+        buf = ctypes.create_unicode_buffer(512)
+        if ctypes.windll.kernel32.GetShortPathNameW(path, buf, 512) and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+# ----------------------------------------------------------------------
+# MQTT-РЕТРАНСЛЯТОР (путь как у Linda)
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — MQTT-ретранслятор («путь как у Linda»): свой мини-клиент
+# MQTT 3.1.1 поверх TCP без внешних зависимостей + E2E-шифрование комнат.
+
+
+MQTT_BROKERS = [("broker.emqx.io", 1883), ("broker.hivemq.com", 1883),
+                ("test.mosquitto.org", 1883)]
+MQTT_PREFIX = "hearyou-v1"
+
+
+# ---------------------------------------------------------------- крипто
+
+def _pair(a, b):
+    return "|".join(sorted([a or "", b or ""]))
+
+
+def room_id(a, b):
+    return hashlib.sha256(("hyv1|" + _pair(a, b)).encode("utf-8")).hexdigest()[:20]
+
+
+def room_key(a, b):
+    return hashlib.sha256(("hykey|" + _pair(a, b)).encode("utf-8")).digest()
+
+
+def stream_xor(key, data):
+    out = bytearray(len(data))
+    ctr = 0
+    i = 0
+    while i < len(data):
+        block = hmac.new(key, struct.pack(">Q", ctr), hashlib.sha256).digest()
+        chunk = data[i:i + 32]
+        for j, byte in enumerate(chunk):
+            out[i + j] = byte ^ block[j]
+        i += 32
+        ctr += 1
+    return bytes(out)
+
+
+# ---------------------------------------------------------------- MQTT 3.1.1
+
+def _varint(n):
+    out = bytearray()
+    while True:
+        d = n % 128
+        n //= 128
+        if n:
+            d |= 0x80
+        out.append(d)
+        if not n:
+            break
+    return bytes(out)
+
+
+class MiniMqtt:
+    """Мини-клиент MQTT 3.1.1: CONNECT/SUBSCRIBE/PUBLISH/PUBACK/PINGREQ,
+    переподключение по кругу к списку брокеров, пересылка пакетов в handler."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.connected = False
+        self.stopped = False
+        self.subs = []
+        self.sock = None
+        self._mid = 0
+        self._pub_drops = 0
+        self._lock = threading.Lock()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    # --- публичное ---
+
+    def subscribe(self, topic):
+        if topic not in self.subs:
+            self.subs.append(topic)
+        if self.connected:
+            try:
+                self._send_subscribe(topic)
+            except Exception:
+                pass
+
+    def publish(self, topic, payload, qos=0):
+        with self._lock:
+            if not self.connected or self.sock is None:
+                raise RuntimeError("нет связи с ретранслятором")
+            body = struct.pack(">H", len(topic)) + topic.encode("utf-8")
+            flags = 0
+            if qos:
+                self._mid = (self._mid + 1) & 0xFFFF
+                body += struct.pack(">H", self._mid)
+                flags = qos << 1
+            body += payload
+            try:
+                if not self._send_or_skip(_packet(3, flags, body)):
+                    self._pub_drops += 1
+                    return
+            except OSError:
+                # v1.8.0: сбой отправки (таймаут = сеть притормозила). sendall мог
+                # отправить пакет ЧАСТИЧНО — дальше поток MQTT был бы испорчен и
+                # соединение тихо умирало (звук пропадал, keepalive не проходил).
+                # Рвём соединение явно: pump-цикл сразу переподключится к брокеру.
+                self._drop()
+                raise RuntimeError("ретранслятор потерян, переподключаемся")
+
+    def _send_or_skip(self, data, timeout=0.1):
+        """Отправка с бюджетом 0.1 с: если сокет не готов — кадр выбрасывается,
+        соединение и поток не блокируются (sendall на медленной сети вешал
+        отправку и рвал звук секундными паузами)."""
+        s = self.sock
+        if s is None:
+            return False
+        deadline = time.time() + timeout
+        view = memoryview(data)
+        while view:
+            left = deadline - time.time()
+            if left <= 0:
+                return False
+            _, w, _ = select.select([], [s], [], left)
+            if not w:
+                return False
+            try:
+                n = s.send(view)
+            except (socket.timeout, BlockingIOError):
+                # частичная запись уже возможна — поток повреждён
+                raise
+            view = view[n:]
+        return True
+
+    def _drop(self):
+        self.connected = False
+        sock = self.sock
+        self.sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    # --- внутреннее ---
+
+    def _send_subscribe(self, topic):
+        self._mid = (self._mid + 1) & 0xFFFF
+        body = struct.pack(">H", self._mid)
+        t = topic.encode("utf-8")
+        body += struct.pack(">H", len(t)) + t + b"\x00"
+        self.sock.sendall(_packet(8, 2, body))
+
+    def _connect(self, host, port):
+        s = socket.create_connection((host, port), timeout=10)
+        cid = ("hy-" + os.urandom(6).hex()).encode("utf-8")
+        # имя протокола "MQTT", уровень 4, флаги 0, keepalive 60
+        body = struct.pack(">H", 4) + b"MQTT" + bytes([4, 0])
+        body += struct.pack(">H", 60)
+        body += struct.pack(">H", len(cid)) + cid
+        s.sendall(_packet(1, 0, body))
+        s.settimeout(1.0)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                t, _fl, p = self._read_packet(s)
+            except socket.timeout:
+                continue
+            if t == 2 and len(p) >= 2 and p[1] == 0:
+                return s
+            if t is not None:
+                raise ConnectionError("ретранслятор отклонил подключение")
+        raise ConnectionError("таймаут подключения к ретранслятору")
+
+    def _read_packet(self, s):
+        h = self._recv_exact(s, 1)
+        t = h[0] >> 4
+        flags = h[0] & 0x0F
+        mult = 1
+        rl = 0
+        while True:
+            b = self._recv_exact(s, 1)[0]
+            rl += (b & 127) * mult
+            if not (b & 128):
+                break
+            mult *= 128
+        payload = self._recv_exact(s, rl) if rl else b""
+        return t, flags, payload
+
+    @staticmethod
+    def _recv_exact(s, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = s.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("ретранслятор закрыл соединение")
+            buf += chunk
+        return buf
+
+    def _loop(self):
+        while not self.stopped:
+            for host, port in MQTT_BROKERS:
+                if self.stopped:
+                    return
+                try:
+                    s = self._connect(host, port)
+                except Exception:
+                    # v2.0.0 HY-FAST: 1 с вместо 3 с — дыра в голосе при сбое
+                    # брокера втрое короче
+                    time.sleep(1.0)
+                    continue
+                self.sock = s
+                self.connected = True
+                try:
+                    for topic in list(self.subs):
+                        self._send_subscribe(topic)
+                    last_ping = time.time()
+                    while not self.stopped:
+                        if time.time() - last_ping > 30:
+                            s.sendall(_packet(12, 0, b""))
+                            last_ping = time.time()
+                        try:
+                            t, fl, p = self._read_packet(s)
+                        except socket.timeout:
+                            continue
+                        if t == 3:                      # PUBLISH
+                            try:
+                                tl = struct.unpack(">H", p[:2])[0]
+                                topic = p[2:2 + tl].decode("utf-8", "ignore")
+                                qos = (fl >> 1) & 0x03
+                                off = 2 + tl + (2 if qos else 0)
+                                self.handler(topic, p[off:])
+                            except Exception:
+                                pass
+                        # 4=PUBACK, 13=PINGRESP — игнорируем
+                except Exception:
+                    pass
+                self.connected = False
+                self._drop()
+                if not self.stopped:
+                    # v2.0.0 HY-FAST: переподключаемся через 1 с — джиттер-буфер
+                    # (300 мс+) + FEC часто полностью закрывают паузу
+                    time.sleep(1.0)
+
+
+def _packet(type_, flags, body):
+    return bytes([(type_ << 4) | flags]) + _varint(len(body)) + body
+
+# ----------------------------------------------------------------------
+# СЕССИИ И ИСТОРИЯ
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — сессии чатов и хранение истории.
+
+
+
+
+# ---------------------------------------------------------------- сессия чата
+
+class Session:
+    def __init__(self, backend, peer_id, nick=None):
+        self.backend = backend
+        self.peer_id = peer_id
+        self.nick = nick or ("id:" + short_id(peer_id))
+        self.online = False
+        self.last_mode = ""
+        self.unread = 0
+        self.last_active = 0.0
+        self.messages = load_history_entry(peer_id)
+
+    @property
+    def key(self):
+        return self.peer_id
+
+    def preview(self):
+        for row in reversed(self.messages):
+            try:
+                text = row[0]
+            except Exception:
+                continue
+            return clean_text(text).replace("\n", " ")[:40]
+        return "нет сообщений"
+
+    def add_local(self, text, mine, system=False, ts=None):
+        self.messages.append([text, mine, system, ts if ts is not None else time.time()])
+        self.last_active = time.time()
+        trim_history(self.messages)
+        save_history_entry(self.peer_id, self.messages)
+
+    def add_remote(self, text, ts=None):
+        self.messages.append([text, False, False, ts if ts is not None else time.time()])
+        self.last_active = time.time()
+        trim_history(self.messages)
+        save_history_entry(self.peer_id, self.messages)
+
+
+def load_history_entry(key):
+    hist = load_json(HISTORY_PATH, {})
+    out = []
+    try:
+        for row in hist.get(key, []):
+            if (isinstance(row, list) and len(row) in (3, 4)
+                    and isinstance(row[0], str) and isinstance(row[1], bool)
+                    and isinstance(row[2], bool)):
+                if len(row) == 3:
+                    out.append([row[0], row[1], row[2], 0.0])
+                else:
+                    out.append(row)
+    except Exception:
+        pass
+    return out
+
+
+def save_history_entry(key, messages):
+    hist = load_json(HISTORY_PATH, {})
+    hist[key] = messages
+    if len(hist) > 200:
+        keep = sorted(hist.items(), key=lambda kv: -len(kv[1]))[:200]
+        hist = dict(keep)
+    save_json(HISTORY_PATH, hist)
+
+
+def trim_history(messages):
+    if len(messages) > 500:
+        del messages[:len(messages) - 500]
+
+# ----------------------------------------------------------------------
+# ЗВУК: захват/воспроизведение + µ-law
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU v1.9.0 — звук для звонков: захват/воспроизведение + µ-law кодек.
+#
+#   ПК:      pip install sounddevice
+#   Android: pyjnius уже есть в Pydroid 3; дай Pydroid доступ к микрофону
+#            в настройках Android.
+#
+# ГЛАВНОЕ ИЗМЕНЕНИЕ v1.9.0 («как по телефону, без прерываний»):
+# воспроизведение больше НИКОГДА не останавливается и не ждёт сеть.
+# Есть непрерывный выход (_VoiceOut):
+#   • сеть кладёт голос в очередь (push), плеер тянет кадры строго по такту;
+#   • если кадр не успел прибыть — НЕ тишина и НЕ пауза, а PLC: последний
+#     кадр повторяется с затуханием (до 4 кадров = 200 мс), потом мягкая
+#     тишина; слух воспринимает это как «шум ветка», а не как провал;
+#   • джиттер-буфер АДАПТИВНЫЙ: после каждого провала запас растёт
+#     (+2 кадра, до 3 с), после ~20 с ровной сети — уменьшается на кадр
+#     (до 300 мс), чтобы задержка не разгонялась бесконечно;
+#   • захват тоже непрерывный (callback на ПК, фоновый поток на Android),
+#     read() выдаёт ровно один кадр 50 мс — такт отправки не плавает.
+
+
+RATE = 8000              # Гц, моно
+CHUNK = 400              # сэмплов в чанке = 50 мс
+BYTES_PER_CHUNK = CHUNK * 2
+FRAME = BYTES_PER_CHUNK  # кадр звука в БАЙТАХ: 800 байт = 400 сэмплов = 50 мс
+
+JITTER_PRIME = 10        # кадров (500 мс) до старта звука — запас под TCP-«пилу»
+JITTER_MAX = 20          # кадров (1 с) максимум в очереди: больше — разговор
+                         # превращается в радиосвязь с запаздыванием
+
+# v2.0.0 «РЕЖИМ ТЕЛЕФОННОЙ ЛИНИИ» — HY-DTX (детектор тишины):
+VAD_RMS = 320            # порог RMS: ниже — тишина, голос не передаём
+VAD_HOLD = 0.3           # сколько секунд держать «речь» после всплеска
+DTX_PERIOD = 0.4         # пульс тишины в паузе (с) — кормит сторож связи
+
+
+class AudioError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- µ-law кодек
+
+_ULAW_BIAS = 0x84
+_ULAW_CLIP = 32635
+
+
+def _ulaw_single(s):
+    """один сэмпл int16 → один байт µ-law."""
+    if s < 0:
+        sign = 0x80
+        s = -s
+    else:
+        sign = 0
+    if s > _ULAW_CLIP:
+        s = _ULAW_CLIP
+    s += _ULAW_BIAS
+    exp = 7
+    mask = 0x4000
+    while exp > 0 and not (s & mask):
+        exp -= 1
+        mask >>= 1
+    mant = (s >> (exp + 3)) & 0x0F
+    return ~(sign | (exp << 4) | mant) & 0xFF
+
+
+_ULAW_ENC16 = None   # ленивая таблица 65536: беззнаковое представление -> байт µ-law
+
+
+def ulaw_encode(pcm):
+    """bytes int16 LE → bytes µ-law (в 2 раза короче).
+
+    Таблица 65536 значений + struct.unpack + map: кодирование чанка ~0.05 мс."""
+    global _ULAW_ENC16
+    t = _ULAW_ENC16
+    if t is None:
+        t = bytearray(65536)
+        for u in range(65536):
+            t[u] = _ulaw_single(u - 65536 if u > 32767 else u)
+        _ULAW_ENC16 = t
+    n = len(pcm) // 2
+    if not n:
+        return b""
+    return bytes(map(t.__getitem__, struct.unpack("<%dH" % n, pcm[:2 * n])))
+
+
+def _build_ulaw_table():
+    table = []
+    for i in range(256):
+        u = ~i & 0xFF
+        t = ((u & 0x0F) << 3) + 0x84
+        t <<= (u & 0x70) >> 4
+        if u & 0x80:
+            t = 0x84 - t
+        else:
+            t = t - 0x84
+        table.append(max(-32768, min(32767, t)))
+    return table
+
+
+_ULAW_TABLE = _build_ulaw_table()
+
+
+def ulaw_decode(data):
+    """bytes µ-law → bytes int16 LE (bulk через array('h'), без цикла)."""
+    if not data:
+        return b""
+    out = array.array("h", map(_ULAW_TABLE.__getitem__, data))
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out.tobytes()
+
+
+def _fade(pcm, n):
+    """повтор кадра с затуханием 0.8^n (packet loss concealment)."""
+    if n <= 1:
+        return pcm
+    k = 0.8 ** n
+    out = array.array("h", pcm)
+    for i, v in enumerate(out):
+        v = int(v * k)
+        out[i] = -32768 if v < -32768 else (32767 if v > 32767 else v)
+    return out.tobytes()
+
+
+# ------------------------------------------------- v2.0.0: HY-DTX / HY-FEC
+
+def _rms_int16(pcm):
+    """v2.0.0: RMS int16-сигнала — детектор тишины (VAD) для HY-DTX.
+
+    Чистый Python без numpy: 400-800 сэмплов на такт, стоимость < 0.05 мс."""
+    n = len(pcm) // 2
+    if not n:
+        return 0
+    acc = 0
+    for x in array.array("h", pcm):
+        acc += x * x
+    return int((acc / float(n)) ** 0.5)
+
+
+def voice_rx_plan(rx_seq, value):
+    """v2.0.0: план воспроизведения одного входящего голосового пакета.
+
+    Возвращает (new_seq, blobs):
+      blobs — список µ-law-паков В ПРАВИЛЬНОМ ПОРЯДКЕ: сначала кадры
+      потерянного такта, восстановленные из FEC-копии "p" (HY-FEC), потом
+      текущие кадры "b". Пусто/None — играть нечего (пульс тишины HY-DTX,
+      дубликат QoS1, устаревший пакет после переподключения).
+
+    Пакеты БЕЗ поля "s" (собеседник старее v2.0) играются как раньше —
+    полная совместимость в обе стороны."""
+    if not isinstance(value, dict):
+        return rx_seq, None
+    try:
+        cur = base64.b64decode(str(value.get("b") or ""))
+    except Exception:
+        cur = b""
+    raw_s = value.get("s")
+    if raw_s is None:
+        # старый собеседник: пакет без номера — просто играем
+        return rx_seq, ([cur] if cur else None)
+    try:
+        s = int(raw_s)
+    except Exception:
+        return rx_seq, ([cur] if cur else None)
+    if s <= rx_seq:
+        # дубликат QoS1 или пакет, уже сыгранный до переподключения
+        return rx_seq, None
+    if s == rx_seq + 2 and value.get("p"):
+        # ровно один такт потерялся — бесшовно восстанавливаем из FEC-копии
+        try:
+            prev = base64.b64decode(str(value["p"]))
+        except Exception:
+            prev = b""
+        if prev:
+            blobs = [prev] + ([cur] if cur else [])
+            return s, blobs
+    return s, ([cur] if cur else None)
+
+
+# ---------------------------------------------------------------- выход звука
+
+class _VoiceOut:
+    """НЕПРЕРЫВНЫЙ выход: сеть подкидывает кадры (push), плеер тянет ровно
+    по такту (pull/next_frame) — и никогда не ждёт и не останавливается.
+
+    • push(pcm): pcm (байты int16, любой размер кратности кадру) режется на
+      кадры FRAME и кладётся в очередь; переполнение (JITTER_MAX) —
+      выбрасываем САМЫЕ СТАРЫЕ кадры (поздние бесполезны, задержку копить
+      нельзя).
+    • next_frame(): кадр из очереди, а если он не успел прибыть — PLC:
+      последний кадр с затуханием (до 4 кадров), затем тишина. Каждый
+      провал увеличивает целевой запас (+2 кадра), 400 кадров ровной сети
+      подряд уменьшают его на кадр — задержка подстраивается сама.
+    • pull(need): ровно need байт (для колбэков PortAudio с произвольным
+      размером блока), остаток хранится до следующего вызова — ни один
+      сэмпл не выбрасывается.
+    """
+
+    def __init__(self):
+        self.q = collections.deque()
+        self.target = JITTER_PRIME
+        self._last = b"\x00" * FRAME
+        self._rem = b""
+        self._plc = 0
+        self._good = 0
+        # v1.9.0: диагностика прерывистости — попадает в ~/hearyou_diag.txt
+        self.diag = {"underruns": 0, "plc_ms": 0, "dropped": 0,
+                     "max_depth": 0, "target": JITTER_PRIME}
+
+    def push(self, pcm):
+        i = 0
+        n = len(pcm)
+        while i + FRAME <= n:
+            self.q.append(pcm[i:i + FRAME])
+            i += FRAME
+        if i < n:
+            tail = pcm[i:]
+            self.q.append(tail + b"\x00" * (FRAME - len(tail)))
+        while len(self.q) > JITTER_MAX:
+            self.q.popleft()
+            self.diag["dropped"] += 1
+        if len(self.q) > self.diag["max_depth"]:
+            self.diag["max_depth"] = len(self.q)
+
+    def next_frame(self):
+        if self.q:
+            self._good += 1
+            if self._good >= 400 and self.target > JITTER_PRIME:
+                self.target -= 1
+                self._good = 0
+            f = self.q.popleft()
+            self._last = f
+            self._plc = 0
+            return f
+        # провал: кадр не успел — маскируем, НЕ останавливая поток
+        self._good = 0
+        self.diag["underruns"] += 1
+        if self.target < JITTER_MAX:
+            self.target = min(JITTER_MAX, self.target + 2)
+        self.diag["target"] = self.target
+        if self._plc < 4:
+            f = _fade(self._last, self._plc + 1)
+            self.diag["plc_ms"] += 50
+            self._plc += 1
+            return f
+        return b"\x00" * FRAME
+
+    def pull(self, need):
+        buf = self._rem
+        while len(buf) < need:
+            buf += self.next_frame()
+        self._rem = buf[need:]
+        return buf[:need]
+
+
+# ---------------------------------------------------------------- вход звука
+
+class _MicBuf:
+    """Вход: сырые блоки захвата (переменной длины) → read() выдаёт РОВНО
+    один кадр FRAME (50 мс). Хвост кадра хранится до следующего вызова —
+    данные capture'а никогда не выбрасываются посередине.
+    read() ждёт не дольше 1 с, затем подставляет тишину: такт отправки
+    (_mic_loop) не ломается даже если захват на мгновение замолчал."""
+
+    def __init__(self):
+        self._in_q = collections.deque()
+        self._in_buf = b""
+
+    def _push_in(self, raw):
+        if raw:
+            self._in_q.append(raw)
+
+    def read(self):
+        deadline = time.time() + 1.0
+        buf = self._in_buf
+        while len(buf) < FRAME:
+            try:
+                buf += self._in_q.popleft()
+            except IndexError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.004)
+        self._in_buf = buf[FRAME:]
+        if len(buf) >= FRAME:
+            return buf[:FRAME]
+        return b"\x00" * FRAME          # тишина вместо ошибки — такт цел
+
+    def try_read(self):
+        buf = self._in_buf
+        while len(buf) < FRAME:
+            try:
+                buf += self._in_q.popleft()
+            except IndexError:
+                self._in_buf = b""
+                return None
+        self._in_buf = buf[FRAME:]
+        return buf[:FRAME]
+
+
+# ---------------------------------------------------------------- ПК: sounddevice
+
+class _SDAudio(_MicBuf):
+    """ПК: sounddevice в callback-режиме.
+
+    v1.9.0: колбэки PortAudio НИКОГДА не блокируются и не ходят в Python-
+    очереди с ожиданием — захват сам складывает данные, воспроизведение
+    само забирает из _VoiceOut (ровно столько байт, сколько просит драйвер).
+    На Windows размер блока колбэка гуляет (240/480/512 фреймов вместо 400)
+    — это больше не проблема: pull(need) добирает ровно need байт, вход
+    переклеивается в кадры FRAME без потерь."""
+
+    def __init__(self):
+        import sounddevice as sd
+        _MicBuf.__init__(self)
+        self._out = _VoiceOut()
+        self.diag = self._out.diag
+        self._in = sd.RawInputStream(samplerate=RATE, blocksize=CHUNK,
+                                     channels=1, dtype="int16",
+                                     callback=self._in_cb)
+        self._out_s = sd.RawOutputStream(samplerate=RATE, blocksize=CHUNK,
+                                         channels=1, dtype="int16",
+                                         callback=self._out_cb)
+        self._in.start()
+        self._out_s.start()
+
+    def _in_cb(self, indata, frames, time_info, status):
+        if frames > 0:
+            self._push_in(bytes(indata))
+
+    def _out_cb(self, outdata, frames, time_info, status):
+        outdata[:] = self._out.pull(frames * 2)
+
+    def play(self, pcm):
+        self._out.push(pcm)
+
+    def close(self):
+        for s in (self._in, self._out_s):
+            try:
+                s.stop()
+                s.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------- Android: pyjnius
+
+_JNI_CACHE = {}
+
+
+def _jni():
+    """Лениво грузим pyjnius БЕЗ статических импортов (jnius есть только
+    внутри Pydroid 3, поэтому на ПК PyCharm ругался «Unresolved reference»
+    на строки `from jnius import ...` — теперь таких строк нет вообще).
+
+    pyjnius >= 1.6 прячет класс jarray: его нет в __all__ модуля jnius.jnius,
+    поэтому `from jnius import jarray` падает (ровно та ошибка, что была на
+    телефоне: «cannot import name 'jarray' from 'jnius'»). Достаём jarray
+    напрямую из скомпилированного модуля; если и это не сработало — вернём
+    None, и байтовые буферы сделаем через java.lang.reflect.
+
+    Возвращает (autoclass, jarray|None). Бросает исключение, если pyjnius
+    недоступен совсем (не Android).
+    """
+    if "autoclass" in _JNI_CACHE:
+        return _JNI_CACHE["autoclass"], _JNI_CACHE["jarray"]
+    j = importlib.import_module("jnius")
+    autoclass = j.autoclass
+    try:
+        jarray = importlib.import_module("jnius.jnius").jarray
+    except Exception:
+        jarray = getattr(j, "jarray", None)   # старые pyjnius
+    _JNI_CACHE["autoclass"] = autoclass
+    _JNI_CACHE["jarray"] = jarray
+    return autoclass, jarray
+
+
+class _JavaBytes:
+    """Буферы byte[] для AudioRecord/AudioTrack без привязки к версии pyjnius.
+
+    С jarray:   jarray("b")(n) — java-массив, rec.read() пишет прямо в него.
+    Без jarray: массив создаём через java.lang.reflect.Array.newInstance,
+                а данные забираем копией через java.util.Arrays.copyOf.
+    """
+
+    def __init__(self, autoclass, jarray):
+        self._jarray = jarray
+        self._Refl = self._ByteCls = self._Arrays = None
+        if jarray is None:
+            Byte = autoclass("java.lang.Byte")
+            self._Refl = autoclass("java.lang.reflect.Array")
+            self._ByteCls = Byte.TYPE
+            self._Arrays = autoclass("java.util.Arrays")
+
+    def make(self, n):
+        if self._jarray is not None:
+            return self._jarray("b")(n)
+        return self._Refl.newInstance(self._ByteCls, n)
+
+    def captured(self, buf, got):
+        """bytes из буфера после rec.read(buf, 0, n, 0)."""
+        if self._jarray is not None:
+            return bytes((x & 0xFF) for x in buf[:got])
+        raw = self._Arrays.copyOf(buf, got)
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
+        return bytes((x & 0xFF) for x in raw)
+
+    def playable(self, data):
+        """аргумент для track.write(...); bytes pyjnius сам конвертирует в byte[]."""
+        if self._jarray is None:
+            return data
+        arr = self._jarray("b")(len(data))
+        for i, b in enumerate(data):
+            arr[i] = b - 256 if b > 127 else b
+        return arr
+
+
+def _android_perm_hint():
+    """Android 6.0+: проверяем RECORD_AUDIO и просим его, если нет.
+
+    Возвращает None, если разрешение есть/неизвестно (пробуем микрофон как есть),
+    или текст-подсказку, если разрешения точно нет (мы уже показали системный
+    диалог или показать его не смогли).
+
+    ВАЖНО: даже без разрешения звонок не ломается — воспроизведение (слышать
+    собеседника) работает, а микрофон подключится после «Разрешить» благодаря
+    авто-повтору в звонке.
+    """
+    perm = "android.permission.RECORD_AUDIO"
+    activity = None
+    # Pydroid 3 — это НЕ Kivy-активити org.kivy.android.PythonActivity,
+    # поэтому пробуем несколько известных вариантов:
+    for cls, attr in (("org.kivy.android.PythonActivity", "mActivity"),
+                      ("ru.iiec.pydroid3.PydroidActivity", "mActivity"),
+                      ("ru.iiec.pydroid3.MainActivity", "mActivity")):
+        try:
+            autoclass, _ja = _jni()
+            activity = getattr(autoclass(cls), attr, None)
+        except Exception:
+            activity = None
+        if activity is not None:
+            break
+    if activity is None:
+        # не нашли активити — проверить/запросить нечем, пробуем микрофон как есть
+        return None
+    try:
+        if activity.checkSelfPermission(perm) == 0:
+            return None   # разрешение есть
+    except Exception:
+        return None   # старый Android (< 6.0) — разрешения выдаются при установке
+    # Проверяем, заявлено ли RECORD_AUDIO в манифесте приложения. Android
+    # молча отклоняет запрос разрешения, которого НЕТ в манифесте: ни диалога,
+    # ни переключателя «Микрофон» в настройках. У самого Pydroid 3 записи
+    # аудио в манифесте нет — её добавляет плагин IIEC с Google Play.
+    declared = None
+    try:
+        pm = activity.getPackageManager()
+        GET_PERMISSIONS = 0x00000040   # PackageManager.GET_PERMISSIONS
+        pi = pm.getPackageInfo(activity.getPackageName(), GET_PERMISSIONS)
+        req = pi.requestedPermissions
+        if req is not None:
+            declared = perm in list(req)
+    except Exception:
+        declared = None
+    if declared is False:
+        return ("Микрофон недоступен: у Pydroid 3 нет разрешения на запись аудио. "
+                "Установи из Google Play бесплатный «Pydroid permissions plugin» "
+                "(разработчик IIEC), перезапусти Pydroid 3 и снова позвони — "
+                "появится окно «Разрешить микрофон». Слышать собеседника можно и сейчас")
+    # разрешение в манифесте есть, но не выдано — показываем системный диалог
+    # (Android запомнит ответ, и в настройках приложения появится переключатель)
+    try:
+        activity.requestPermissions([perm], 4242)
+    except Exception:
+        pass
+    return ("Нужно разрешение на микрофон: нажми «Разрешить» в окне Android. "
+            "Звук подключится сам, звонок можно не завершать")
+
+
+class _AndroidAudio(_MicBuf):
+    """Микрофон+звук через pyjnius. Если микрофон недоступен (нет разрешения) —
+    НЕ падаем: работаем в режиме «слышу, но не говорю», а ретрай-цикл звонка
+    подключит микрофон, как только пользователь нажмёт «Разрешить».
+
+    v1.9.0: воспроизведение — НЕПРЕРЫВНЫЙ поток. Отдельный поток тянет из
+    _VoiceOut ровно по кадру 50 мс и пишет в AudioTrack (режим стриминга,
+    write() сам держит такт). Поток НИКОГДА не останавливается и не копится
+    заново: если сеть задержала кадры — PLC внутри _VoiceOut маскирует провал,
+    и звук не «проваливается» после каждой паузы."""
+
+    def __init__(self):
+        autoclass, jarray = _jni()
+        self._jb = _JavaBytes(autoclass, jarray)
+        self._run = True
+        _MicBuf.__init__(self)
+        self._out = _VoiceOut()
+        self.diag = self._out.diag
+        self.mic_error = _android_perm_hint()
+        AudioRecord = autoclass("android.media.AudioRecord")
+        AudioTrack = autoclass("android.media.AudioTrack")
+        AudioFormat = autoclass("android.media.AudioFormat")
+        # AudioSource достаём ОТДЕЛЬНЫМ классом: обращение
+        # MediaRecorder.AudioSource.MIC на части версий pyjnius падает с
+        # «no attribute mNativeMediaRecorder» (jnius разворачивает ВСЕ
+        # статические поля класса, включая приватные). Внутренний класс
+        # MediaRecorder$AudioSource это обходит. MIC == 6 (константа Android).
+        try:
+            AudioSource = autoclass("android.media.MediaRecorder$AudioSource")
+            mic_src = AudioSource.MIC
+        except Exception:
+            mic_src = 6   # MediaRecorder.AudioSource.MIC
+        ch_in = AudioFormat.CHANNEL_IN_MONO
+        ch_out = AudioFormat.CHANNEL_OUT_MONO
+        fmt = AudioFormat.ENCODING_PCM_16BIT
+        # --- вывод (критично: без него не услышим собеседника) ---
+        min_out = AudioTrack.getMinBufferSize(RATE, ch_out, fmt)
+        if min_out <= 0:
+            raise AudioError("Android: аудиовыход недоступен (minBufferSize)")
+        # STREAM_MUSIC=3 — громкость медиа (STREAM_VOICE_CALL часто на нуле).
+        # Пытаемся дважды: со стандартным и с увеличенным буфером (часть
+        # устройств с Mali не стартует с буфером впритык).
+        track = None
+        for buf in (max(min_out, FRAME * 4), min_out * 4):
+            try:
+                t = AudioTrack(3, RATE, ch_out, fmt, buf, 1)
+            except Exception:
+                continue
+            if t.getState() == 1:   # STATE_INITIALIZED
+                track = t
+                break
+        if track is None:
+            raise AudioError("Android: аудиовыход не инициализирован")
+        self._track = track
+        # Строгая проверка getPlayState() ненадёжна: на части устройств она
+        # возвращает не PLAYSTATE_PLAYING сразу после play() (или даже вообще
+        # не меняется), хотя write() работает нормально. Поэтому: пробуем
+        # play() дважды и судим о выводе по ФАКТИЧЕСКОЙ записи в трек.
+        try:
+            self._track.play()
+        except Exception:
+            time.sleep(0.05)
+            try:
+                self._track.play()
+            except Exception:
+                pass
+        ok_out = True
+        try:
+            # короткий пробный кадр (50 мс тишины = 800 байт): в буфер
+            # >= 3200 байт помещается без блокировки; если write вернул
+            # ошибку — вывод действительно мёртв
+            probe = bytes(FRAME)
+            w = self._track.write(probe, 0, len(probe))
+            if isinstance(w, int) and w < 0:
+                ok_out = False
+        except Exception:
+            ok_out = False
+        if not ok_out:
+            raise AudioError("Android: вывод звука не работает (write)")
+        # --- захват микрофона (не критичен: попробуем ещё раз позже) ---
+        self._rec = None
+        try:
+            min_in = AudioRecord.getMinBufferSize(RATE, ch_in, fmt)
+            if min_in <= 0:
+                raise AudioError("minBufferSize <= 0")
+            rec = AudioRecord(mic_src, RATE, ch_in,
+                              fmt, max(min_in, FRAME * 4))
+            if rec.getState() != 1:   # STATE_UNINITIALIZED
+                raise AudioError("AudioRecord не инициализирован "
+                                 "(нет разрешения?)")
+            rec.startRecording()
+            if rec.getRecordingState() != 3:   # RECORDSTATE_RECORDING
+                raise AudioError("запись не запустилась (нет разрешения?)")
+            self._rec = rec
+            self.mic_error = None
+        except Exception as e:
+            self._rec = None
+            hint = self.mic_error or ""
+            self.mic_error = ((hint + " " if hint else "")
+                              + "Микрофон сейчас недоступен: " + str(e)[:80])
+        if self._rec is not None:
+            threading.Thread(target=self._capture_loop, daemon=True).start()
+        threading.Thread(target=self._play_loop, daemon=True).start()
+
+    def _capture_loop(self):
+        # читаем ровно FRAME байт (400 сэмплов = 50 мс) за раз: read() у
+        # AudioRecord считает БАЙТЫ, и кадр отправки теперь совпадает с кадром
+        # захвата — без «полускоростного» голоса и лишней переклейки
+        jb = self._jb
+        n = FRAME
+        buf = jb.make(n)
+        while self._run:
+            try:
+                got = self._rec.read(buf, 0, n, 0)   # 0 = READ_BLOCKING
+            except Exception:
+                time.sleep(0.05)
+                continue
+            if got <= 0:
+                time.sleep(0.01)
+                continue
+            try:
+                self._push_in(jb.captured(buf, got))
+            except Exception:
+                time.sleep(0.01)
+
+    def _play_loop(self):
+        # НЕПРЕРЫВНОЕ воспроизведение: тянем из _VoiceOut кадр за кадром.
+        # pull() мгновенно выдаёт либо реальный кадр, либо PLC/тишину, поэтому
+        # поток никогда не ждёт сеть; write() в стриминговом AudioTrack сам
+        # держит такт 50 мс, упираясь в свой внутренний буфер.
+        jb = self._jb
+        while self._run:
+            try:
+                pcm = self._out.pull(FRAME)
+                self._track.write(jb.playable(pcm), 0, FRAME)
+            except Exception:
+                time.sleep(0.02)
+
+    def read(self):
+        if self._rec is None:
+            # микрофона нет — цикл звонка в это время шлёт keepalive и ждёт
+            # ретрай: как только разрешение дадут, микрофон подключится
+            raise AudioError(self.mic_error or "Микрофон недоступен")
+        return _MicBuf.read(self)
+
+    def play(self, pcm):
+        self._out.push(pcm)
+
+    def close(self):
+        self._run = False
+        try:
+            if self._rec is not None:
+                self._rec.stop()
+                self._rec.release()
+        except Exception:
+            pass
+        try:
+            self._track.stop()
+            self._track.release()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- выбор бэкенда
+
+def get_audio():
+    try:
+        import sounddevice  # noqa: F401
+    except Exception:
+        sounddevice = None
+    if sounddevice is not None:
+        try:
+            return _SDAudio()
+        except Exception as e:
+            # sounddevice есть, но звук не открылся (микрофон занят/нет устройства)
+            raise AudioError("ПК: звук не открылся: " + str(e)[:140])
+    try:
+        _jni()
+        jnius_ok = True
+    except Exception:
+        jnius_ok = False
+    if jnius_ok:
+        try:
+            return _AndroidAudio()
+        except AudioError:
+            raise          # точная причина — покажем её в карточке звонка
+        except Exception as e:
+            raise AudioError("Android: аудио не открылось: " + str(e)[:140])
+    raise AudioError("Нет звука. ПК: pip install sounddevice. "
+                     "Android: разреши Pydroid 3 доступ к микрофону "
+                     "в настройках Android")
+# ----------------------------------------------------------------------
+# ДИЗАЙН-СИСТЕМА
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — дизайн-система: палитра, скруглённые кнопки, поля, аватары,
+# статусы, пузыри сообщений. Все визуальные примитивы собраны здесь.
+
+
+
+
+# ---------------------------------------------------------------- палитра
+
+BG = (0.09, 0.11, 0.14, 1)            # фон окна
+SURFACE = (0.115, 0.14, 0.175, 1)     # шапка, панель ввода, drawer
+CARD = (0.155, 0.185, 0.23, 1)        # карточки, поля
+FIELD = (0.155, 0.185, 0.23, 1)
+FIELD_FOCUS = (0.19, 0.225, 0.275, 1)
+ICON_BG = (0.19, 0.225, 0.275, 1)     # круглые кнопки-иконки
+ACCENT_BTN = (0.16, 0.44, 0.80, 1)    # синие кнопки
+GREEN_BTN = (0.14, 0.46, 0.30, 1)     # позвонить / ответить
+RED_BTN = (0.55, 0.20, 0.22, 1)
+GRAY_BTN = (0.24, 0.28, 0.34, 1)
+ROW = (0, 0, 0, 0.16)                 # строка списка на тёмном фоне
+ROW_ACTIVE = (0.14, 0.25, 0.38, 1)    # выбранный чат
+ONLINE_DOT = (0.30, 0.80, 0.49, 1)
+OFFLINE_DOT = (0.40, 0.45, 0.52, 1)
+TXT = (0.91, 0.93, 0.95, 1)
+TXT_MUTED = (0.50, 0.57, 0.64, 1)
+HINT_COL = (0.45, 0.52, 0.60, 1)
+
+
+# ---------------------------------------------------------------- поля/кнопки
+
+class HintInput(TextInput):
+    """TextInput со СВОЕЙ подсказкой вместо родного hint_text.
+
+    Родной hint_text в Kivy+SDL2 на части систем (в том числе Windows)
+    рисуется одним символом «?» вместо текста — подсказка просто не
+    доезжает до текстуры. Обычный Label тот же текст печатает нормально,
+    поэтому подсказку рисуем сами: Label-ребёнок, который виден только
+    когда поле пустое и не в фокусе.
+    """
+
+    def __init__(self, **kw):
+        hint = kw.pop("hint_text", "") or ""
+        super(HintInput, self).__init__(**kw)
+        self.hint_text = ""  # родную подсказку отключаем совсем
+        self._hint_lbl = Label(text=hint, halign="left", valign="middle",
+                               color=HINT_COL, font_size=self.font_size,
+                               size_hint=(None, None),
+                               size=(self.width, self.height))
+        self.add_widget(self._hint_lbl)
+        self.bind(pos=self._hint_sync, size=self._hint_sync,
+                  text=self._hint_show, focus=self._hint_show,
+                  font_size=self._hint_font)
+        self._hint_sync()
+        self._hint_show()
+
+    def _hint_sync(self, *a):
+        # padding у TextInput всегда разворачивается в 4 значения
+        px, pt, pr, pb = (list(self.padding) + [0, 0, 0, 0])[:4]
+        self._hint_lbl.size = (max(self.width - px - pr, dp(10)),
+                               max(self.height - pt - pb, dp(10)))
+        self._hint_lbl.pos = (self.x + px, self.y + pb)
+        self._hint_lbl.text_size = (self._hint_lbl.width, None)
+
+    def _hint_show(self, *a):
+        self._hint_lbl.opacity = 1 if (not self.text and not self.focus) else 0
+
+    def _hint_font(self, *a):
+        self._hint_lbl.font_size = self.font_size
+        self._hint_sync()
+
+
+def styled_input(**kw):
+    """Поле ввода со скруглённым фоном и подсветкой при фокусе."""
+    kw.setdefault("multiline", False)
+    kw.setdefault("font_size", dp(15))
+    kw.setdefault("background_normal", "")
+    kw.setdefault("background_active", "")
+    kw.setdefault("background_disabled_normal", "")
+    kw.setdefault("background_color", (0, 0, 0, 0))
+    kw.setdefault("foreground_color", (0.91, 0.93, 0.95, 1))
+    kw.setdefault("cursor_color", (ACCENT[0], ACCENT[1], ACCENT[2], 1))
+    kw.setdefault("hint_text_color", (0.45, 0.52, 0.60, 1))
+    kw.setdefault("padding", [dp(14), dp(12)])
+    kw.setdefault("write_tab", False)
+    ti = HintInput(**kw)
+    with ti.canvas.before:
+        ti._bg_col = Color(*FIELD)
+        ti._bg = RoundedRectangle(pos=ti.pos, size=ti.size,
+                                  radius=[dp(12)] * 4)
+    ti.bind(pos=lambda i, p: setattr(i._bg, "pos", p),
+            size=lambda i, s: setattr(i._bg, "size", s))
+
+    def _focus(i, val):
+        i._bg_col.rgba = FIELD_FOCUS if val else FIELD
+    ti.bind(focus=_focus)
+    return ti
+
+
+class RoundButton(Button):
+    """Кнопка со скруглённым фоном.
+
+    ВАЖНО: у Kivy-кнопки есть своя белая текстура-подложка, которую она
+    рисует ПОВЕРХ canvas.before и красит через background_color. Поэтому
+    родная background_color всегда прозрачная, а видимый цвет живёт в
+    свойстве fill — иначе получается белый квадрат с невидимым текстом.
+    """
+
+    fill = ListProperty(ACCENT_BTN)
+
+    def __init__(self, radius=12, **kw):
+        kw["background_color"] = (1, 1, 1, 0)
+        super(RoundButton, self).__init__(**kw)
+        self.background_normal = ""
+        self.background_down = ""
+        self.background_disabled_normal = ""
+        r = [dp(radius)] * 4
+        with self.canvas.before:
+            self._bg_col = Color(*self.fill)
+            self._bg = RoundedRectangle(pos=self.pos, size=self.size,
+                                        radius=r)
+        self.bind(pos=lambda i, p: setattr(self._bg, "pos", p),
+                  size=lambda i, s: setattr(self._bg, "size", s),
+                  fill=self._apply_fill,
+                  state=lambda i, s: self._apply_fill())
+
+    def _apply_fill(self, *a):
+        c = self.fill
+        if self.state == "down":
+            f = 0.72
+            self._bg_col.rgba = (c[0] * f, c[1] * f, c[2] * f, c[3])
+        else:
+            self._bg_col.rgba = (c[0], c[1], c[2], c[3])
+
+
+def styled_button(text, color, **kw):
+    kw.setdefault("color", (1, 1, 1, 1))
+    kw.setdefault("bold", True)
+    kw.setdefault("font_size", dp(14))
+    return RoundButton(text=text, fill=color, **kw)
+
+
+def icon_button(text, color=ICON_BG, width=None, font=None):
+    """Круглая кнопка-иконка для шапки."""
+    kw = dict(size_hint=(None, 1), width=dp(46), font_size=dp(20),
+              radius=dp(15), fill=color)
+    if width:
+        kw["width"] = dp(width)
+    if font:
+        kw["font_size"] = dp(font)
+    return RoundButton(text=text, **kw)
+
+
+# ---------------------------------------------------------------- подписи
+
+def status_label():
+    lb = Label(markup=True, halign="left", valign="middle",
+               color=TXT_MUTED, font_size=dp(12), size_hint_y=None)
+    lb.bind(width=lambda i, w: setattr(i, "text_size", (w, None)),
+            texture_size=lambda i, ts: setattr(
+                i, "height", max(ts[1], dp(14)) + dp(2)))
+    return lb
+
+
+def hint_label(text):
+    lb = Label(markup=True, halign="center", valign="middle",
+               color=TXT_MUTED, font_size=dp(13), text=text)
+    lb.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+    return lb
+
+
+def divider():
+    """Тонкая линия-разделитель."""
+    w = Widget(size_hint=(1, None), height=dp(1))
+    with w.canvas:
+        Color(1, 1, 1, 0.05)
+        w._ln = Rectangle(pos=w.pos, size=w.size)
+    w.bind(pos=lambda i, p: setattr(i._ln, "pos", p),
+           size=lambda i, s: setattr(i._ln, "size", s))
+    return w
+
+
+# ---------------------------------------------------------------- аватары
+
+AV_COLORS = [(0.20, 0.56, 0.93, 1), (0.18, 0.65, 0.48, 1),
+             (0.72, 0.47, 0.16, 1), (0.62, 0.36, 0.86, 1),
+             (0.85, 0.38, 0.42, 1), (0.30, 0.60, 0.70, 1)]
+
+
+def nick_color(nick):
+    if not nick:
+        return AV_COLORS[0]
+    return AV_COLORS[int(md5(nick.encode("utf-8")).hexdigest(), 16) % len(AV_COLORS)]
+
+
+def avatar_label(nick, d, online=None):
+    """Кружок-аватар с первой буквой ника.
+
+    online=None — без точки, True/False — точка «в сети» внизу справа.
+    Позиция круга привязана к виджету (иначе Kivy рисует его в углу).
+    """
+    root = FloatLayout(size_hint=(None, None), size=(d, d))
+    dd = max(d * 0.26, dp(11))
+    with root.canvas:
+        Color(*nick_color(nick))
+        circ = Ellipse(size=(d, d), pos=root.pos)
+        dot = None
+        if online is not None:
+            Color(*(ONLINE_DOT if online else OFFLINE_DOT))
+            dot = Ellipse(size=(dd, dd))
+
+    def _sync(i, _v=None):
+        circ.pos = i.pos
+        if dot is not None:
+            dot.pos = (i.x + d - dd * 0.82, i.y - dd * 0.18)
+    root.bind(pos=_sync, size=_sync)
+
+    lb = Label(text=(nick or "")[:1].upper(), bold=True,
+               color=(1, 1, 1, 1), font_size=int(d * 0.42),
+               size_hint=(1, 1))
+    root.add_widget(lb)
+    return root
+
+
+def card_bg(w, radius=(14,), color=(0.13, 0.17, 0.22, 1)):
+    """Скруглённая тёмная подложка под карточку."""
+    with w.canvas.before:
+        Color(*color)
+        w._bg_rect = RoundedRectangle(pos=w.pos, size=w.size,
+                                      radius=[dp(r) for r in radius])
+    w.bind(pos=lambda i, p: setattr(i._bg_rect, "pos", p),
+           size=lambda i, s: setattr(i._bg_rect, "size", s))
+
+
+# ---------------------------------------------------------------- затемнение
+
+class Scrim(Widget):
+    """Полупрозрачная заглушка на весь экран; тап по ней вызывает cb."""
+
+    def __init__(self, cb=None, **kw):
+        super(Scrim, self).__init__(**kw)
+        self.cb = cb
+        with self.canvas:
+            Color(0, 0, 0, 0.55)
+            self._rect = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=lambda i, p: setattr(i._rect, "pos", p),
+                  size=lambda i, s: setattr(i._rect, "size", s))
+
+    def on_touch_down(self, touch):
+        if self.cb and self.collide_point(*touch.pos):
+            self.cb()
+            return True
+        return super(Scrim, self).on_touch_down(touch)
+
+
+# ---------------------------------------------------------------- пузыри
+
+class BubbleRow(BoxLayout):
+    """Строка сообщения: пузырь с текстом и временем.
+
+    Пузырь растёт до 72% ширины окна, потом текст переносится.
+    Хвостик пузыря зависит от стороны (моё/чужое).
+    """
+
+    def __init__(self, text, mine, ts=0.0, **kw):
+        super(BubbleRow, self).__init__(orientation="vertical",
+                                        size_hint_y=None,
+                                        padding=[dp(10), dp(2)], **kw)
+        self.mine = mine
+        body = esc(clean_text(text or ""))
+        when = ""
+        if ts:
+            try:
+                when = time.strftime("%H:%M", time.localtime(ts))
+            except Exception:
+                when = ""
+
+        bg = (0.16, 0.42, 0.74, 1) if mine else (0.17, 0.21, 0.27, 1)
+        fg = (1, 1, 1, 1) if mine else (0.89, 0.93, 0.96, 1)
+        tc = (0.80, 0.86, 0.92, 0.85) if mine else (0.52, 0.60, 0.68, 1)
+        radius = ([dp(18), dp(18), dp(18), dp(5)] if mine
+                  else [dp(18), dp(18), dp(5), dp(18)])
+
+        self._lb = Label(text=body, markup=True, color=fg, halign="left",
+                         valign="middle", font_size=dp(15),
+                         size_hint=(None, None), size=(dp(30), dp(20)))
+        self._lb.bind(texture_size=self._fit)
+
+        self._tl = Label(text=when, markup=True,
+                         color=tc, font_size=dp(10),
+                         halign="right", valign="middle",
+                         size_hint=(1, None), height=dp(14))
+        self._tl.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+
+        self.bubble = BoxLayout(orientation="vertical",
+                                size_hint=(None, None),
+                                size=(dp(60), dp(50)),
+                                padding=[dp(12), dp(6)])
+        with self.bubble.canvas.before:
+            Color(*bg)
+            self._rect = RoundedRectangle(pos=self.bubble.pos,
+                                          size=self.bubble.size,
+                                          radius=radius)
+        rect = self._rect
+        self.bubble.bind(pos=lambda i, p: setattr(rect, "pos", p),
+                         size=lambda i, s: setattr(rect, "size", s))
+        self.bubble.add_widget(self._lb)
+        self.bubble.add_widget(self._tl)
+
+        row = BoxLayout(size_hint_y=None, height=self.bubble.height)
+        if mine:
+            row.add_widget(Widget())
+        row.add_widget(self.bubble)
+        if not mine:
+            row.add_widget(Widget())
+        self.add_widget(row)
+        self.bubble.bind(size=lambda i, s: setattr(row, "height", s[1]))
+        self.bind(width=self._rewrap)
+
+    # подгон ширины текста под texture_size
+    def _fit(self, i, ts):
+        maxw = max(Window.width * 0.72 - dp(24), dp(60))
+        w = min(max(ts[0], dp(30)), maxw)
+        i.size = (w, max(ts[1], dp(18)))
+
+    # при изменении ширины окна — пересчитать перенос строк
+    def _rewrap(self, *a):
+        self._lb.text_size = (None, None)
+
+# ----------------------------------------------------------------------
+# СЕТЬ: очередь событий
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — очередь событий сеть → UI (потокобезопасно).
+
+
+class BusMixin:
+    def post(self, fn, *args):
+        self.q.put((fn, args))
+
+    def drain(self, dt):
+        while True:
+            try:
+                fn, args = self.q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fn(*args)
+            except Exception:
+                traceback.print_exc()
+
+# ----------------------------------------------------------------------
+# СЕТЬ: librats-узел (здесь IMPORT_ERROR)
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — узел librats: старт, колбэки, hello/msg. Здесь же IMPORT_ERROR.
+
+
+try:
+    from librats_py import RatsNode, LogLevel, set_log_level
+    IMPORT_ERROR = ""
+except Exception as _e:
+    IMPORT_ERROR = repr(_e)
+
+
+class NodeMixin:
+    # ---------------------------------------------------------------- запуск
+    def start(self):
+        threading.Thread(target=self._node_thread, daemon=True).start()
+        threading.Thread(target=self._public_ip_loop, daemon=True).start()
+        threading.Thread(target=self._mqtt_pump_loop, daemon=True).start()
+        threading.Thread(target=self._presence_loop, daemon=True).start()
+
+    def _node_thread(self):
+        try:
+            os.makedirs(IDENT_DIR, exist_ok=True)
+            data_dir = short_path(IDENT_DIR)
+            self.node = RatsNode(listen_port=BASE_PORT, protocol=PROTO,
+                                 data_dir=data_dir, max_peers=64)
+            set_log_level(LogLevel.WARN)
+            node = self.node
+            node.enable_json()
+            node.enable_peer_exchange()
+            node.enable_reconnect_lost(30000)
+            node.on_peer_connected(self._cb_connected)
+            node.on_peer_disconnected(self._cb_disconnected)
+            node.on_dial_failed(self._cb_dial_failed)
+            node.on_json("hello", self._cb_hello)
+            node.on_json("msg", self._cb_msg)
+            node.on_json("call", self._cb_call)
+            node.on_json("voice", self._cb_voice)
+            node.start()
+            self.my_port = node.listen_port
+            self.ready = True
+            self.post(self.app.on_node_ready)
+            self._hello_retry_loop()
+        except Exception:
+            err = traceback.format_exc()
+            print(err)
+            self.post(self.app.on_node_failed, err)
+
+    def _public_ip_loop(self):
+        import urllib.request
+        while not self.stopped:
+            ip = ""
+            for url in ("https://api.ipify.org", "https://ifconfig.me"):
+                try:
+                    with urllib.request.urlopen(url, timeout=6) as r:
+                        cand = r.read(64).decode("utf-8", "ignore").strip()
+                        if IP_RE.match(cand):
+                            ip = cand
+                            break
+                except Exception:
+                    ip = ""
+            if ip and ip != self.public_ip:
+                self.public_ip = ip
+                self.post(self.app._refresh_addr)
+            time.sleep(60.0 if ip else 5.0)
+
+    def _hello_retry_loop(self):
+        # первые ~30 секунд дублируем hello всем подключенным пирам,
+        # чтобы точно обменялись адресами/никами
+        for _ in range(10):
+            if self.stopped:
+                return
+            try:
+                if self.node is not None:
+                    hello = {"nick": self.my_nick, "id": self.own_id(),
+                             "addr": self.my_addr()}
+                    for pid in list(self.node.peer_ids):
+                        try:
+                            self.node.send_json(pid, "hello", hello)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            time.sleep(3.0)
+
+    # ---------------------------------------------------------------- данные
+    def own_id(self):
+        try:
+            return self.node.local_id
+        except Exception:
+            return ""
+
+    def my_addr(self):
+        port = self.my_port or BASE_PORT
+        if self.public_ip:
+            return self.public_ip + ":" + str(port)
+        try:
+            import socket
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("8.8.8.8", 80))
+                ip = s.getsockname()[0]
+            finally:
+                s.close()
+            if ip:
+                return ip + ":" + str(port)
+        except Exception:
+            pass
+        return "127.0.0.1:" + str(port)
+
+    def nat_line(self):
+        try:
+            nm = self.node.nat_mapping
+        except Exception:
+            nm = None
+        if nm:
+            return "NAT: порт проброшен"
+        if self.public_ip:
+            return "NAT: внешний IP найден"
+        return "NAT: без проброса — поможет ретранслятор"
+
+    # ---------------------------------------------------------------- колбэки
+    def _send_hello(self, pid):
+        try:
+            self.node.send_json(pid, "hello", {
+                "nick": self.my_nick, "id": self.own_id(),
+                "addr": self.my_addr()})
+        except Exception:
+            pass
+
+    def _cb_connected(self, pid):
+        try:
+            info = self.node.peer_info(pid)
+            addr = getattr(info, "address", "") or ""
+        except Exception:
+            addr = ""
+        self._send_hello(pid)
+        sess = self._ensure_session(pid, self._nick_from_peers(pid))
+        if addr and ":" in addr:
+            self._remember_peer(sess.nick, addr, pid)
+        if not sess.online:
+            sess.online = True
+            sess.last_mode = "p2p"
+            self.post(self.app.on_peer_online, pid)
+
+    def _cb_disconnected(self, pid, reason=None):
+        self.on_call_peer_gone(pid)
+        sess = self.sessions.get(pid)
+        if sess is not None and sess.online:
+            sess.online = False
+            self.post(self.app.on_peer_offline, pid)
+
+    def _cb_dial_failed(self, address):
+        self.post(self.app.on_dial_failed, str(address))
+
+    def _cb_hello(self, pid, value):
+        try:
+            nick = str((value or {}).get("nick") or "").strip().lower()[:32]
+            addr = str((value or {}).get("addr") or "")
+        except Exception:
+            nick, addr = "", ""
+        if nick:
+            self._remember_peer(nick, addr, pid)
+        sess = self._ensure_session(pid, nick)
+        # прямой контакт вместо релея: объединяем чаты
+        if nick:
+            rk = "mqtt:" + nick
+            if rk in self.sessions and rk != pid:
+                merged = self.sessions.pop(rk)
+                seen = set(map(tuple, sess.messages))
+                for m in merged.messages:
+                    if tuple(m) not in seen:
+                        sess.messages.append(m)
+                trim = False
+                if len(sess.messages) > 500:
+                    del sess.messages[:len(sess.messages) - 500]
+                    trim = True
+                if trim or merged.messages:
+                    save_history_entry(pid, sess.messages)
+                self.post(self.app.on_chat_merged, rk, pid)
+        if not sess.online:
+            sess.online = True
+            sess.last_mode = "p2p"
+            self.post(self.app.on_peer_online, pid)
+        self._helloed = True
+
+    def _cb_msg(self, pid, value):
+        try:
+            mid = str((value or {}).get("id") or "")
+            text = str((value or {}).get("text") or "")
+            ts = float((value or {}).get("ts") or time.time())
+        except Exception:
+            return
+        if not text:
+            return
+        now = time.time()
+        if mid:
+            if mid in self._seen_ids and now - self._seen_ids[mid] < DEDUPE_SEC:
+                return
+            self._seen_ids[mid] = now
+            if len(self._seen_ids) > 2000:
+                self._seen_ids = {}
+        sess = self._ensure_session(pid, self._nick_from_peers(pid))
+        sess.add_remote(text, ts)
+        self.post(self.app.on_new_msg, sess.key, text, False, ts)
+
+# ----------------------------------------------------------------------
+# СЕТЬ: ретранслятор
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — ретранслятор MQTT (путь как у Linda): presence / want / room.
+
+
+
+class RelayMixin:
+    # ---------------------------------------------------------------- статус
+    def mqtt_line(self):
+        if self.mqtt is not None and self.mqtt.connected:
+            return "Ретранслятор: подключен"
+        return "Ретранслятор: подключение…"
+
+    # ---------------------------------------------------------------- поток
+    def _mqtt_pump_loop(self):
+        try:
+            self.mqtt = MiniMqtt(self._mqtt_handler)
+        except Exception:
+            traceback.print_exc()
+
+    def _presence_loop(self):
+        # публикуем presence регулярно: пиры, которые подключились к
+        # ретранслятору позже, всё равно нас увидят
+        while not self.stopped:
+            time.sleep(45.0)
+            if self.stopped:
+                return
+            try:
+                self._mqtt_publish_presence()
+            except Exception:
+                pass
+
+    # ---------------------------------------------------------------- топики
+    def _mqtt_publish_presence(self):
+        if self.mqtt is None or not self.my_nick:
+            return
+        topic = MQTT_PREFIX + "/who/" + self.my_nick
+        if topic not in self._rooms_sub:
+            self._rooms_sub.add(topic)
+            self.mqtt.subscribe(topic)
+        # слушаем и «меня ищут»
+        wtopic = MQTT_PREFIX + "/want/" + self.my_nick
+        if wtopic not in self._rooms_sub:
+            self._rooms_sub.add(wtopic)
+            self.mqtt.subscribe(wtopic)
+        payload = json.dumps({"nick": self.my_nick, "id": self.own_id(),
+                              "addr": self.my_addr()}).encode("utf-8")
+        try:
+            self.mqtt.publish(topic, payload, qos=0)
+        except Exception:
+            pass
+
+    def _mqtt_ensure_room(self, other_nick):
+        if self.mqtt is None or not self.my_nick or not other_nick:
+            return
+        topic = MQTT_PREFIX + "/room/" + room_id(self.my_nick, other_nick)
+        if topic not in self._rooms_sub:
+            self._rooms_sub.add(topic)
+            self.mqtt.subscribe(topic)
+
+    # ---------------------------------------------------------------- обработка
+    def _mqtt_handler(self, topic, payload):
+        try:
+            if topic.startswith(MQTT_PREFIX + "/who/"):
+                nick = topic.rsplit("/", 1)[1]
+                self._cb_mqtt_presence(nick, json.loads(payload.decode("utf-8")))
+            elif topic.startswith(MQTT_PREFIX + "/want/"):
+                nick = topic.rsplit("/", 1)[1]
+                self._cb_mqtt_want(nick, json.loads(payload.decode("utf-8")))
+            elif topic.startswith(MQTT_PREFIX + "/room/"):
+                self._cb_mqtt_relay(json.loads(payload.decode("utf-8")))
+        except Exception:
+            traceback.print_exc()
+
+    def _cb_mqtt_presence(self, nick, data):
+        try:
+            pid = str((data or {}).get("id") or "")
+            addr = str((data or {}).get("addr") or "")
+        except Exception:
+            return
+        if not nick:
+            return
+        # проверка ника на экране регистрации
+        st = getattr(self.app, "_nick_state", None)
+        if st and st.get("nick") == nick and not st.get("done"):
+            st["done"] = True
+            if pid and pid == self.own_id():
+                self.post(self.app.set_nick_status,
+                          "Ник «" + nick + "» — это ты", "warn")
+            else:
+                self.post(self.app.set_nick_status,
+                          "Ник «" + nick + "» уже занят", "bad")
+            return
+        if pid and pid == self.own_id():
+            return
+        # интересен ли нам этот пир?
+        want = bool(self.hunt and self.hunt.get("nick") == nick)
+        known = nick in load_json(PEERS_PATH, {})
+        have = ("mqtt:" + nick) in self.sessions
+        if not (want or known or have):
+            return
+        self._remember_peer(nick, addr if ADDR_RE.match(addr) else "", "")
+        self._mqtt_ensure_room(nick)
+        sess = self._ensure_session("mqtt:" + nick, nick)
+        if not sess.online:
+            sess.online = True
+            sess.last_mode = "relay"
+            self.post(self.app.on_hunt_found, nick, True)
+
+    def _cb_mqtt_want(self, nick, data):
+        try:
+            f = str((data or {}).get("f") or "")
+        except Exception:
+            f = ""
+        if not f or f == self.my_nick:
+            return
+        if nick != self.my_nick:
+            return
+        # нас ищут — отвечаем presence и открываем комнату
+        self._mqtt_publish_presence()
+        self._remember_peer(f, "", "")
+        self._mqtt_ensure_room(f)
+        sess = self._ensure_session("mqtt:" + f, f)
+        if not sess.online:
+            sess.online = True
+            sess.last_mode = "relay"
+            self.post(self.app.on_hunt_found, f, True)
+
+    def _cb_mqtt_relay(self, env):
+        try:
+            f = str((env or {}).get("f") or "")
+            t = str((env or {}).get("t") or "")
+            mid = str((env or {}).get("id") or "")
+            raw = base64.b64decode(str((env or {}).get("b") or ""))
+        except Exception:
+            return
+        if not f or t != self.my_nick or f == self.my_nick:
+            return
+        rk = room_key(self.my_nick, f)
+        try:
+            payload = json.loads(stream_xor(rk, raw).decode("utf-8"))
+        except Exception:
+            return
+        kind = str((payload or {}).get("kind") or "msg")
+        # звонки и голос идут тем же E2E-каналом, что и сообщения
+        if kind in ("call", "voice"):
+            self._remember_peer(f, "", "")
+            self._mqtt_ensure_room(f)
+            sess = self._ensure_session("mqtt:" + f, f)
+            if not sess.online:
+                sess.online = True
+                sess.last_mode = "relay"
+            if kind == "call":
+                self._cb_call("mqtt:" + f, payload)
+            else:
+                self._cb_voice("mqtt:" + f, payload)
+            return
+        # сообщение (kind=="msg" или поле kind отсутствует — старые версии)
+        text = str((payload or {}).get("text") or "")
+        if not text:
+            return
+        ts = float((payload or {}).get("ts") or time.time())
+        now = time.time()
+        if mid:
+            if mid in self._seen_ids and now - self._seen_ids[mid] < DEDUPE_SEC:
+                return
+            self._seen_ids[mid] = now
+            if len(self._seen_ids) > 2000:
+                self._seen_ids = {}
+        self._remember_peer(f, "", "")
+        self._mqtt_ensure_room(f)
+        sess = self._ensure_session("mqtt:" + f, f)
+        if not sess.online:
+            sess.online = True
+            sess.last_mode = "relay"
+        sess.add_remote(text, ts)
+        self.post(self.app.on_new_msg, sess.key, text, False, ts)
+
+    # ---------------------------------------------------------------- отправка
+    def send_peer(self, key, channel, payload, qos=1):
+        """Отправка JSON пиру: напрямую (librats) или через ретранслятор (E2E).
+
+        Для ретранслятора channel превращается в поле kind внутри зашифрованного
+        пакета — получатель маршрутизирует его в msg/call/voice.
+        """
+        if key.startswith("mqtt:"):
+            if self.mqtt is None:
+                raise RuntimeError("нет связи с ретранслятором")
+            nick = key[5:]
+            body = dict(payload)
+            body["kind"] = channel
+            rk = room_key(self.my_nick, nick)
+            env = {"f": self.my_nick, "t": nick,
+                   "b": base64.b64encode(
+                       stream_xor(rk, json.dumps(body).encode("utf-8"))
+                   ).decode("ascii")}
+            self.mqtt.publish(
+                MQTT_PREFIX + "/room/" + room_id(self.my_nick, nick),
+                json.dumps(env).encode("utf-8"), qos=qos)
+        else:
+            self.node.send_json(key, channel, payload)
+
+# ----------------------------------------------------------------------
+# СЕТЬ: сессии
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — сессии чатов: поиск по нику, память о пирах, статус сети.
+
+
+
+class SessionsMixin:
+    def _nick_from_peers(self, pid):
+        peers = load_json(PEERS_PATH, {})
+        for nick, e in peers.items():
+            try:
+                if str((e or {}).get("id") or "") == pid:
+                    return nick
+            except Exception:
+                continue
+        return ""
+
+    def _remember_peer(self, nick, addr, pid):
+        if not nick:
+            return
+        peers = load_json(PEERS_PATH, {})
+        e = peers.get(nick) or {}
+        if pid:
+            e["id"] = pid
+        if addr:
+            e["addr"] = addr
+        e["ts"] = time.time()
+        peers[nick] = e
+        save_json(PEERS_PATH, peers)
+
+    def _ensure_session(self, key, nick=None):
+        sess = self.sessions.get(key)
+        if sess is None:
+            sess = Session(self, key, nick)
+            if nick and key.startswith("mqtt:"):
+                # relay-сессия может узнать ник позже — ключ уже mqtt:<nick>
+                pass
+            self.sessions[key] = sess
+            self.post(self.app.on_chat_added, key)
+        elif nick and sess.nick != nick and not sess.nick.startswith("id:"):
+            sess.nick = nick
+            self.post(self.app.on_chat_renamed, key)
+        elif nick and sess.nick.startswith("id:"):
+            sess.nick = nick
+            self.post(self.app.on_chat_renamed, key)
+        return sess
+
+    def find_by_nick(self, nick):
+        nick = (nick or "").strip().lower()
+        for sess in self.sessions.values():
+            if sess.nick == nick:
+                return sess
+        return None
+
+    def net_line(self):
+        direct = sum(1 for k, s in self.sessions.items()
+                     if s.online and not k.startswith("mqtt:"))
+        relay = sum(1 for k, s in self.sessions.items()
+                    if s.online and k.startswith("mqtt:"))
+        parts = []
+        if direct:
+            parts.append("прямых: " + str(direct))
+        if relay:
+            parts.append("через ретранслятор: " + str(relay))
+        return "Соединения: " + (", ".join(parts) if parts else "нет активных")
+
+# ----------------------------------------------------------------------
+# СЕТЬ: поиск пиров
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — поиск пира: по нику (через want/presence) и по известным адресам.
+
+
+
+
+class HunterMixin:
+    # ---------------------------------------------------------------- адрес
+    def _dial(self, host, port):
+        if self.node is None:
+            return False
+        try:
+            self.node.connect(host, port)
+            self.node.add_reconnect(host, port)
+            return True
+        except Exception:
+            return False
+
+    def connect_to(self, text):
+        text = (text or "").strip().lower()
+        if not text:
+            return ""
+        m = ADDR_RE.match(text)
+        if m:
+            host, port = m.group(1), int(m.group(2))
+            if self._dial(host, port):
+                self._remember_peer("", text, "")
+                return "Подключаюсь к " + text + "…"
+            return "Не удалось подключиться к " + text
+        if not NICK_RE.match(text):
+            return "Нужен ник (a-z0-9_-, 3-20) или IP:PORT"
+        if self.find_by_nick(text) is not None:
+            self.start_hunt(text)
+            return "Ищу «" + text + "» через ретранслятор…"
+        self.start_hunt(text)
+        return "Ищу «" + text + "»…"
+
+    # ---------------------------------------------------------------- звонок
+    def _dial_known(self, nick):
+        for key, e in load_json(PEERS_PATH, {}).items():
+            if key != nick:
+                continue
+            addr = str((e or {}).get("addr") or "")
+            m = ADDR_RE.match(addr)
+            if m:
+                self._dial(m.group(1), int(m.group(2)))
+
+    def _dial_all_known(self):
+        for key, e in load_json(PEERS_PATH, {}).items():
+            addr = str((e or {}).get("addr") or "")
+            m = ADDR_RE.match(addr)
+            if m:
+                self._dial(m.group(1), int(m.group(2)))
+
+    # ---------------------------------------------------------------- hunt
+    def start_hunt(self, nick):
+        self.stop_hunt()
+        self.hunt = {"nick": nick, "t0": time.time(), "last_dial": 0.0,
+                     "mqtt": False}
+        # подписка на presence искомого пира (ответ на want придёт туда)
+        if self.mqtt is not None:
+            t = MQTT_PREFIX + "/who/" + nick
+            if t not in self._rooms_sub:
+                self._rooms_sub.add(t)
+                try:
+                    self.mqtt.subscribe(t)
+                except Exception:
+                    pass
+        self.hunt_timer = Clock.schedule_interval(self._hunt_tick, HUNT_POLL)
+        self._hunt_tick(0)
+
+    def _hunt_tick(self, dt):
+        h = self.hunt
+        if not h:
+            return
+        nick = h["nick"]
+        if time.time() - h["t0"] > HUNT_TIMEOUT:
+            self.stop_hunt()
+            self.post(self.app.on_hunt_found, nick, False)
+            return
+        # want шлём на каждом тике: если у пира ретранслятор
+        # переподключился между тиками — запрос не потеряется
+        if self.mqtt is not None and self.mqtt.connected:
+            try:
+                self.mqtt.publish(MQTT_PREFIX + "/want/" + nick,
+                                  json.dumps({"f": self.my_nick}).encode("utf-8"),
+                                  qos=1)
+                h["mqtt"] = True
+            except Exception:
+                pass
+        if time.time() - h["last_dial"] > HUNT_DIAL_EVERY:
+            h["last_dial"] = time.time()
+            self._dial_known(nick)
+            self._dial_all_known()
+
+    def stop_hunt(self):
+        if self.hunt_timer is not None:
+            try:
+                self.hunt_timer.cancel()
+            except Exception:
+                pass
+            self.hunt_timer = None
+        self.hunt = None
+
+# ----------------------------------------------------------------------
+# СЕТЬ: отправка сообщений
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — отправка сообщений (напрямую или через ретранслятор) и удаление чатов.
+
+
+
+class MessagingMixin:
+    def send_text(self, key, text):
+        sess = self.sessions.get(key)
+        if sess is None:
+            return
+        text = (text or "").strip()
+        if not text:
+            return
+        mid = os.urandom(8).hex()
+        payload = {"id": mid, "text": text, "ts": time.time()}
+        sent = False
+        if sess.online and self.node is not None and not key.startswith("mqtt:"):
+            try:
+                self.node.send_json(key, "msg", payload)
+                sent = True
+                sess.last_mode = "p2p"
+                self.last_send_mode = "p2p"
+            except Exception:
+                sent = False
+        if not sent and key.startswith("mqtt:"):
+            try:
+                self.send_peer(key, "msg", payload, qos=1)
+                sent = True
+                sess.last_mode = "relay"
+                self.last_send_mode = "relay"
+            except Exception:
+                self.post(self.app.set_conn,
+                          "Нет связи с ретранслятором", "bad")
+                return
+        if sent:
+            sess.add_local(text, True, ts=payload["ts"])
+            self.post(self.app.on_new_msg, key, text, True, payload["ts"])
+
+    def delete_session(self, key):
+        sess = self.sessions.pop(key, None)
+        if sess is not None:
+            sess.messages = []
+        hist = load_json(HISTORY_PATH, {})
+        if key in hist:
+            hist.pop(key, None)
+            save_json(HISTORY_PATH, hist)
+        if self.call is not None and self.call.get("key") == key:
+            self.hangup()
+        self.post(self.app.on_chat_removed, key)
+
+# ----------------------------------------------------------------------
+# СЕТЬ: звонки (сигналинг + звук)
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — голосовые звонки (сигналинг + звук) поверх прямого P2P и ретранслятора.
+# Сигналинг: JSON-канал "call" {a: invite/accept/reject/end, id: cid}.
+# Звук: JSON-канал "voice" {b: base64(µ-law)} или {ka: 1} (контроль живости).
+# Надёжность:
+#   * end/reject/accept дублируются через 1 с (потеря пакета больше не вешает карточку);
+#   * сторожевой поток: гудок дольше RING_TIMEOUT — «Нет ответа», в активном звонке
+#     нет пакетов дольше LOST_TIMEOUT — «Связь потеряна»;
+#   * keepalive шлёт СТОРОЖ (каждые 3 с), а не только микрофонный цикл: даже если
+#     звук вообще не открылся (нет разрешения/нет sounddevice), звонок не рвётся;
+#   * если звук не открылся — авто-повтор каждые 5 с: дал разрешение посреди звонка
+#     (или поставил sounddevice) — звук подключится сам, без перезвона.
+
+
+RING_TIMEOUT = 45.0     # сколько секунд ждём ответа на гудок
+LOST_TIMEOUT = 10.0     # тишина от пира в активном звонке => связь потеряна
+
+
+class CallMixin:
+    # ---------------------------------------------------------------- исходящий
+    def call_peer(self, key):
+        sess = self.sessions.get(key)
+        if sess is None:
+            return
+        if self.call is not None:
+            self.post(self.app.on_call_status, "Уже идёт звонок", "warn")
+            return
+        if key.startswith("mqtt:"):
+            # звонок через ретранслятор — нужен только брокер
+            if self.mqtt is None or not self.mqtt.connected:
+                self.post(self.app.on_call_status,
+                          "Нет связи с ретранслятором", "bad")
+                return
+        elif self.node is None or not self.ready:
+            self.post(self.app.on_call_status, "Сеть ещё не готова", "bad")
+            return
+        if not sess.online:
+            self.post(self.app.on_call_status,
+                      "Собеседник не в сети", "bad")
+            return
+        cid = os.urandom(6).hex()
+        self.call = {"key": key, "id": cid, "state": "out", "audio": None,
+                     "mute": False, "started": 0.0, "stop": False,
+                     "created": time.time(), "last_rx": time.time(),
+                     "diag": {}}
+        try:
+            self._signal(key, {"a": "invite", "id": cid, "rate": RATE})
+        except Exception as e:
+            self.call = None
+            self.post(self.app.on_call_status,
+                      "Не удалось отправить вызов: " + str(e), "bad")
+            return
+        self._start_watch(cid)
+        self.post(self.app.on_call_outgoing, key, cid)
+
+    # ---------------------------------------------------------------- ответы
+    def _signal(self, key, payload):
+        """Сигналинг с автоповтором: конец/отказ/приём не должны теряться."""
+        def attempt(n):
+            try:
+                self.send_peer(key, "call", payload)
+            except Exception:
+                if n + 1 < 3:
+                    t = threading.Timer(1.0, attempt, (n + 1,))
+                    t.daemon = True
+                    t.start()
+        attempt(0)
+
+    def accept_call(self):
+        call = self.call
+        if call is None or call["state"] != "in":
+            return
+        try:
+            self._signal(call["key"], {"a": "accept", "id": call["id"]})
+        except Exception:
+            key = call["key"]
+            self._cleanup_call()
+            self.post(self.app.on_call_ended, key, "Ошибка соединения")
+            return
+        call["state"] = "active"
+        call["started"] = time.time()
+        call["last_rx"] = time.time()
+        self._start_audio()
+        self.post(self.app.on_call_active, call["key"], call["id"])
+
+    def reject_call(self, busy=False):
+        call = self.call
+        if call is None:
+            return
+        try:
+            self._signal(call["key"], {"a": "reject", "id": call["id"],
+                                       "busy": bool(busy)})
+        except Exception:
+            pass
+        key = call["key"]
+        self._cleanup_call()
+        self.post(self.app.on_call_ended, key, "Отклонено")
+
+    def hangup(self):
+        call = self.call
+        if call is None:
+            return
+        try:
+            self._signal(call["key"], {"a": "end", "id": call["id"]})
+        except Exception:
+            pass
+        key = call["key"]
+        self._cleanup_call()
+        self.post(self.app.on_call_ended, key, "Вызов завершён")
+
+    def toggle_mute(self):
+        call = self.call
+        if call is None:
+            return False
+        call["mute"] = not call["mute"]
+        return call["mute"]
+
+    # ---------------------------------------------------------------- сторож
+    def _start_watch(self, cid):
+        threading.Thread(target=self._watch_loop, args=(cid,),
+                         daemon=True).start()
+
+    def _watch_loop(self, cid):
+        ka_t = 0.0
+        while True:
+            call = self.call
+            if call is None or call.get("id") != cid:
+                return
+            st = call.get("state")
+            now = time.time()
+            # keepalive независимо от аудио: даже если микрофон не открылся,
+            # пир должен видеть живой звонок, иначе его сторож убьёт звонок
+            if st == "active" and now >= ka_t:
+                ka_t = now + 3.0
+                # v1.8.0: раз в 3 с снимаем метрики пути librats (только прямой
+                # P2P) — в диагностике видно, где затыкается сеть
+                if not call["key"].startswith("mqtt:"):
+                    try:
+                        ps = self.node.path_stats(call["key"])
+                        if ps is not None:
+                            d = call.setdefault("diag", {})
+                            d["srtt_ms"] = round(ps.srtt_us / 1000.0, 1)
+                            d["queued_bytes"] = ps.queued_bytes
+                            d["live_expired"] = ps.live_expired
+                            d["loss"] = round(ps.loss, 3)
+                    except Exception:
+                        pass
+                try:
+                    self.send_peer(call["key"], "voice", {"ka": 1}, qos=0)
+                except Exception:
+                    pass
+            if st == "out" and now - call["created"] > RING_TIMEOUT:
+                try:
+                    self._signal(call["key"], {"a": "end", "id": cid})
+                except Exception:
+                    pass
+                key = call["key"]
+                self._cleanup_call()
+                self.post(self.app.on_call_ended, key, "Нет ответа")
+                return
+            if st == "in" and now - call["created"] > RING_TIMEOUT:
+                try:
+                    self._signal(call["key"], {"a": "reject", "id": cid})
+                except Exception:
+                    pass
+                key = call["key"]
+                self._cleanup_call()
+                self.post(self.app.on_call_ended, key, "Пропущенный вызов")
+                return
+            if st == "active" and now - call.get("last_rx", now) > LOST_TIMEOUT:
+                key = call["key"]
+                self._cleanup_call()
+                self.post(self.app.on_call_ended, key, "Связь потеряна")
+                return
+            time.sleep(1.0)
+
+    # ---------------------------------------------------------------- звук
+    def _start_audio(self):
+        call = self.call
+        if call is None or call.get("audio") is not None:
+            return
+        try:
+            audio = get_audio()
+        except AudioError as e:
+            self.post(self.app.on_call_status, str(e), "bad")
+            threading.Thread(target=self._audio_retry_loop, daemon=True).start()
+            return
+        except Exception as e:
+            self.post(self.app.on_call_status, "Аудио: " + repr(e), "bad")
+            threading.Thread(target=self._audio_retry_loop, daemon=True).start()
+            return
+        call["audio"] = audio
+        call.setdefault("tx_q", collections.deque())
+        threading.Thread(target=self._sender_loop, args=(call,),
+                         daemon=True).start()
+        threading.Thread(target=self._mic_loop, args=(audio,),
+                         daemon=True).start()
+
+    def _audio_retry_loop(self):
+        """Пока звонок жив, а звука нет — пробуем открыть аудио каждые 5 с.
+
+        Так звонок не умирает из-за микрофона: дал разрешение посреди звонка
+        или доустановил sounddevice — звук подключится сам."""
+        n = 0
+        while True:
+            call = self.call
+            if call is None or call.get("audio") is not None \
+                    or call.get("stop"):
+                return
+            time.sleep(5.0)
+            call = self.call
+            if call is None or call.get("audio") is not None \
+                    or call.get("stop"):
+                return
+            try:
+                audio = get_audio()
+            except Exception as e:
+                n += 1
+                if n % 3 == 0:   # напоминаем раз в ~15 с, не мельтим
+                    self.post(self.app.on_call_status, str(e)[:160], "bad")
+                continue
+            call = self.call
+            if call is None or call.get("audio") is not None \
+                    or call.get("stop"):
+                try:
+                    audio.close()
+                except Exception:
+                    pass
+                return
+            call["audio"] = audio
+            call.setdefault("tx_q", collections.deque())
+            self.post(self.app.on_call_status, "Звук подключился", "ok")
+            threading.Thread(target=self._sender_loop, args=(call,),
+                             daemon=True).start()
+            threading.Thread(target=self._mic_loop, args=(audio,),
+                             daemon=True).start()
+            return
+
+    def _send_voice(self, call, kind, payload):
+        """v1.8.0: отправка голоса с учётом транспорта.
+
+        Прямой P2P: перед каждым пакетом спрашиваем librats peer_writable() —
+        если очередь пира переполнена (SLOW_CONSUMER на пороге), кадр
+        выбрасываем: лучше дыра в 50 мс, чем растущая очередь из
+        устаревших кадров (эффект «одной секунды с опозданием»).
+
+        Ретранслятор (MQTT): голос всегда QoS 0. QoS 1 ждёт PUBACK от брокера —
+        TCP-сокет блокируется, звук отстаёт и рвётся; голосовые кадры дешевле
+        выбросить, чем подтверждать. Подписка на комнату остаётся QoS 0,
+        поэтому дублей и так не будет."""
+        key = call["key"]
+        voice = "b" in (payload or {})
+        if voice and not key.startswith("mqtt:"):
+            node = self.node
+            if node is not None:
+                try:
+                    if not node.peer_writable(key):
+                        d = call.setdefault("diag", {})
+                        d["not_writable"] = d.get("not_writable", 0) + 1
+                        return
+                except Exception:
+                    pass
+        self.send_peer(key, "voice", payload, qos=0)
+
+    def _tx(self, call, kind, payload):
+        """Отправка голосового пакета БЕЗ блокировки микрофонного цикла.
+
+        Сеть (особенно ретранслятор MQTT) иногда притормаживает: если слать
+        прямо из цикла захвата, отправка блокирует чтение микрофона, чанки
+        пропадают и слова «съедаются» (привет -> ивет). Поэтому кладём пакет
+        в очередь, а отдельный поток-отправитель шлёт их неспеша.
+        """
+        q = call.get("tx_q")
+        if q is None:
+            return
+        while len(q) > 10:      # 10 кадров = 500 мс: при заторе сети выбрасываем
+            q.popleft()         # старые кадры сразу, не копим секунды задержки
+        q.append((kind, payload))
+
+    def _sender_loop(self, call):
+        # отдельный поток: забирает пакеты из tx_q и шлёт пиру.
+        # v1.8.0: меряем время отправки и сбои — попадает в hearyou_diag.txt
+        d = call.setdefault("diag", {})
+        while True:
+            c = self.call
+            if c is None or c.get("stop") or c is not call:
+                return
+            try:
+                kind, payload = call["tx_q"].popleft()
+            except (IndexError, KeyError):
+                time.sleep(0.005)
+                continue
+            t0 = time.time()
+            try:
+                self._send_voice(call, kind, payload)
+            except Exception:
+                d["send_err"] = d.get("send_err", 0) + 1
+            ms = (time.time() - t0) * 1000.0
+            d["send_n"] = d.get("send_n", 0) + 1
+            d["send_ms_sum"] = d.get("send_ms_sum", 0.0) + ms
+            if ms > d.get("send_ms_max", 0.0):
+                d["send_ms_max"] = round(ms, 1)
+
+    def _mic_loop(self, audio):
+        # Такт строго 50 мс на чанк; отправка идёт через отдельный поток
+        # (_sender_loop), поэтому блокировка сети не рвёт захват микрофона.
+        # v2.0.0 «РЕЖИМ ТЕЛЕФОННОЙ ЛИНИИ»:
+        #   HY-DTX: детектор тишины (VAD). Пока собеседник молчит — голос НЕ
+        #           передаём, только пульс каждые DTX_PERIOD. Публичные брокеры
+        #           перестают душить постоянный поток, паузы почти бесплатны.
+        #   HY-FEC: каждый пакет несёт кадры текущего такта ("b") и копию
+        #           кадров предыдущего ("p"). Потеря одного пакета подряд
+        #           восстанавливается у пира БЕЗ звука-дыры.
+        chunk_time = CHUNK / float(RATE)
+        next_t = time.time()
+        ka_t = 0.0
+        fails = 0
+        while True:
+            call = self.call
+            if call is None or call.get("stop"):
+                return
+            d = call.setdefault("diag", {})
+            pcm = None
+            err = None
+            try:
+                pcm = audio.read()
+                fails = 0
+            except Exception as e:
+                err = e
+            now = time.time()
+            if now > next_t + 0.06:
+                d["late_ticks"] = d.get("late_ticks", 0) + 1
+            n_chunks = 1
+            if pcm is not None:
+                chunks = [pcm]
+                while len(chunks) < 4:
+                    try:
+                        extra = audio.try_read()
+                    except Exception:
+                        break
+                    if extra is None:
+                        break
+                    chunks.append(extra)
+                n_chunks = len(chunks)
+                if not call.get("mute"):
+                    t0 = time.time()
+                    joined = b"".join(chunks)
+                    enc = ulaw_encode(joined)
+                    enc_ms = (time.time() - t0) * 1000.0
+                    if enc_ms > d.get("enc_ms_max", 0.0):
+                        d["enc_ms_max"] = round(enc_ms, 2)
+                    # --- HY-DTX: говорим или тишина? ---
+                    rms = _rms_int16(joined)
+                    hold = now < call.get("vad_until", 0.0)
+                    if rms >= VAD_RMS or hold:
+                        if not hold:
+                            call["vad_until"] = now + VAD_HOLD
+                        # --- HY-FEC: текущий такт + копия предыдущего ---
+                        seq = call.setdefault("tx_seq", 0)
+                        call["tx_seq"] = seq + 1
+                        pkt = {"s": seq,
+                               "b": base64.b64encode(enc).decode("ascii")}
+                        # HY-FEC только для прямого P2P: в TCP (MQTT) пакеты не
+                        # теряются и идут по порядку, а копия удваивает пакет
+                        # и забивает публичный брокер.
+                        if not call["key"].startswith("mqtt:"):
+                            prev = call.get("prev_b")
+                            if prev:
+                                pkt["p"] = prev
+                        call["prev_b"] = pkt["b"]
+                        d["sent_packets"] = d.get("sent_packets", 0) + 1
+                        d["sent_chunks"] = d.get("sent_chunks", 0) + n_chunks
+                        if n_chunks > d.get("batch_max", 0):
+                            d["batch_max"] = n_chunks
+                        self._tx(call, "voice", pkt)
+                    elif now >= call.get("dtx_next", 0.0):
+                        # пауза: пульс тишины вместо голосового пакета
+                        call["dtx_next"] = now + DTX_PERIOD
+                        seq = call.setdefault("tx_seq", 0)
+                        call["tx_seq"] = seq + 1
+                        call["prev_b"] = None   # копию молчания не шлём
+                        d["dtx_pings"] = d.get("dtx_pings", 0) + 1
+                        self._tx(call, "voice", {"v": 0, "s": seq})
+                elif now >= ka_t:
+                    # микрофон выключен (mute) — keepalive, чтобы у пира не
+                    # сработал сторож «Связь потеряна»
+                    ka_t = now + 1.0
+                    call["prev_b"] = None
+                    self._tx(call, "voice", {"ka": 1})
+            elif now >= ka_t:
+                # микрофон молчит/читается с ошибкой — keepalive
+                ka_t = now + 1.0
+                self._tx(call, "voice", {"ka": 1})
+            if err is not None:
+                fails += 1
+                # показываем проблему один раз сразу и потом раз в ~8 секунд
+                if fails == 8 or fails % 160 == 0:
+                    self.post(self.app.on_call_status,
+                              "Микрофон не работает: " + repr(err)[:120],
+                              "bad")
+            next_t += chunk_time * n_chunks
+            delay = next_t - time.time()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_t = time.time()  # не успеваем — начинаем такт заново
+
+
+    # ---------------------------------------------------------------- приём
+    def _cb_call(self, pid, value):
+        try:
+            act = str((value or {}).get("a") or "")
+            cid = str((value or {}).get("id") or "")
+        except Exception:
+            return
+        call = self.call
+        if act == "invite":
+            if call is not None:
+                if call.get("id") == cid:
+                    # v1.8.0: дубль invite уже идущего звонка — игнорируем,
+                    # иначе авто-"занят" на свой же звонок обрывает его
+                    return
+                # занят — авто-отказ
+                try:
+                    self._signal(pid, {"a": "reject", "id": cid, "busy": True})
+                except Exception:
+                    pass
+                return
+            sess = self._ensure_session(pid, self._nick_from_peers(pid))
+            sess.online = True
+            self.call = {"key": pid, "id": cid, "state": "in", "audio": None,
+                         "mute": False, "started": 0.0, "stop": False,
+                         "created": time.time(), "last_rx": time.time(),
+                         "diag": {}}
+            self._start_watch(cid)
+            self.post(self.app.on_call_incoming, pid, cid)
+        elif act == "accept":
+            if call and call.get("id") == cid and call.get("state") == "out":
+                call["state"] = "active"
+                call["started"] = time.time()
+                call["last_rx"] = time.time()
+                self._start_audio()
+                self.post(self.app.on_call_active, call["key"], cid)
+        elif act == "reject":
+            if call and call.get("id") == cid:
+                busy = bool((value or {}).get("busy"))
+                key = call["key"]
+                self._cleanup_call()
+                self.post(self.app.on_call_ended, key,
+                          "Абонент занят" if busy else "Вызов отклонён")
+        elif act == "end":
+            # закрываем даже если id не совпал — карточка не должна виснуть
+            if call and (call.get("id") == cid or call.get("key") == pid):
+                key = call["key"]
+                self._cleanup_call()
+                self.post(self.app.on_call_ended, key, "Вызов завершён")
+
+    def _cb_voice(self, pid, value):
+        call = self.call
+        if call is None or call.get("key") != pid:
+            return
+        # любой пакет от пира (в т.ч. keepalive и пульс тишины HY-DTX) —
+        # признак живого звонка
+        call["last_rx"] = time.time()
+        if call["state"] != "active":
+            return
+        audio = call.get("audio")
+        if audio is None:
+            return
+        # v2.0.0: порядок кадров, FEC-восстановление и дедупликацию QoS1
+        # считает чистая функция voice_rx_plan (проверяется тестами)
+        new_seq, blobs = voice_rx_plan(call.get("rx_seq", -1), value)
+        call["rx_seq"] = new_seq
+        if not blobs:
+            return
+        try:
+            if len(blobs) > 1:
+                # HY-FEC: пакет потерялся, но его кадры приехали копией в
+                # следующем пакете — дыры в звуке НЕ БУДЕТ
+                d = call.setdefault("diag", {})
+                d["fec_recovered"] = d.get("fec_recovered", 0) + 1
+            for bl in blobs:
+                if bl:
+                    audio.play(ulaw_decode(bl))
+        except Exception:
+            pass
+
+
+    # ---------------------------------------------------------------- очистка
+    def _write_diag(self, call):
+        """v1.8.0: по окончании звонка дописываем счётчики в ~/hearyou_diag.txt.
+
+        По этому файлу видно, ГДЕ рвётся голос: неуспевающие такты (late_ticks),
+        переполненный пир (not_writable), сбои отправки (send_err/send_ms_max),
+        дыры воспроизведения (underruns/max_gap_ms) и метрики сети (srtt/loss)."""
+        try:
+            d = call.get("diag") or {}
+            lines = ["=== звонок " + time.strftime("%Y-%m-%d %H:%M:%S") + " ===",
+                     "версия: " + VERSION,
+                     "транспорт: " + ("ретранслятор"
+                                      if str(call.get("key", "")).startswith("mqtt:")
+                                      else "прямой P2P")]
+            for k in sorted(d):
+                v = d[k]
+                if k == "send_ms_sum" and d.get("send_n"):
+                    v = "%s (avg %.1f ms)" % (round(v, 1), v / d["send_n"])
+                lines.append("  %s: %s" % (k, v))
+            ad = getattr(call.get("audio"), "diag", None)
+            if ad:
+                lines.append("  -- аудио --")
+                for k in sorted(ad):
+                    lines.append("  %s: %s" % (k, ad[k]))
+            with open(os.path.join(os.path.expanduser("~"),
+                                   "hearyou_diag.txt"),
+                      "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
+    def _cleanup_call(self):
+        call = self.call
+        self.call = None
+        if call is not None:
+            call["stop"] = True
+            self._write_diag(call)
+            audio = call.get("audio")
+            if audio is not None:
+                try:
+                    audio.close()
+                except Exception:
+                    pass
+
+    def on_call_peer_gone(self, pid):
+        call = self.call
+        if call is not None and call.get("key") == pid:
+            self._cleanup_call()
+            self.post(self.app.on_call_ended, pid, "Соединение потеряно")
+
+# ----------------------------------------------------------------------
+# СЕТЬ: сборка Backend
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — Backend: сборка всех сетевых миксинов в один объект.
+
+
+
+class Backend(BusMixin, NodeMixin, RelayMixin, SessionsMixin,
+              HunterMixin, MessagingMixin, CallMixin):
+    def __init__(self, app):
+        self.app = app
+        self.node = None
+        self.ready = False
+        self.my_port = 0
+        self.my_nick = ""
+        self.q = queue.Queue()
+        self.sessions = {}
+        self.hunt = None
+        self.hunt_timer = None
+        self._helloed = False
+        self._seen_ids = {}
+        self.public_ip = ""
+        self.mqtt = None
+        self._rooms_sub = set()
+        self.last_send_mode = ""
+        self.stopped = False
+        self.call = None
+
+    def shutdown(self):
+        self.stopped = True
+        self.stop_hunt()
+        self._cleanup_call()
+        try:
+            if self.node is not None:
+                self.node.stop()
+                self.node.destroy()
+        except Exception:
+            pass
+        try:
+            if self.mqtt is not None:
+                self.mqtt.stopped = True
+                self.mqtt._drop()
+        except Exception:
+            pass
+
+# ----------------------------------------------------------------------
+# UI: экран регистрации
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — экран регистрации: ввод ника, проверка (свободен/занят), вход.
+
+
+
+
+class RegScreenMixin:
+    def build_reg_screen(self):
+        root = AnchorLayout(anchor_x="center", anchor_y="center")
+
+        card = BoxLayout(orientation="vertical", size_hint=(None, None),
+                         width=dp(352), padding=[dp(24), dp(24)],
+                         spacing=dp(12))
+        card_bg(card, radius=(20,), color=(0.13, 0.16, 0.20, 1))
+        card.bind(minimum_height=card.setter("height"))
+
+        # ---- логотип
+        logo_holder = AnchorLayout(size_hint=(1, None), height=dp(84))
+        logo_holder.add_widget(avatar_label("H", dp(78)))
+        card.add_widget(logo_holder)
+
+        ttl = Label(markup=True,
+                    text="[b][color=" + FG + "][size="
+                         + str(int(dp(24))) + "]HEARYOU[/size][/color][/b]",
+                    halign="center", valign="middle", size_hint=(1, None),
+                    height=dp(30))
+        ttl.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+        card.add_widget(ttl)
+
+        sub = status_label()
+        sub.halign = "center"
+        sub.text = "[color=" + "#7f91a4" + \
+            "]P2P-мессенджер: чат и звонки без сервера[/color]"
+        sub.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+        card.add_widget(sub)
+
+        card.add_widget(BoxLayout(size_hint=(1, None), height=dp(8)))
+
+        # ---- ник
+        self.nick_input = styled_input(hint_text="придумай ник (a-z, 0-9)",
+                                       size_hint_y=None, height=dp(48))
+        self.nick_input.font_size = dp(16)
+        self.nick_input.bind(text=self.on_nick_text)
+        card.add_widget(self.nick_input)
+
+        self.nick_status = status_label()
+        self.nick_status.text = "Придумай ник и нажми «Продолжить»"
+        card.add_widget(self.nick_status)
+
+        card.add_widget(BoxLayout(size_hint=(1, None), height=dp(4)))
+
+        # ---- кнопки
+        go = styled_button("Продолжить", (0.16, 0.44, 0.80, 1),
+                           size_hint=(1, None), height=dp(50),
+                           font_size=dp(15), radius=dp(14))
+        go.bind(on_release=lambda i: self.try_continue())
+        card.add_widget(go)
+
+        check = styled_button("Проверить, свободен ли ник",
+                              (0.24, 0.28, 0.34, 1),
+                              size_hint=(1, None), height=dp(44),
+                              font_size=dp(13), radius=dp(12))
+        check.color = (0.80, 0.85, 0.90, 1)
+        check.bind(on_release=lambda i: self.do_check())
+        card.add_widget(check)
+
+        card.add_widget(BoxLayout(size_hint=(1, None), height=dp(4)))
+        card.add_widget(divider())
+
+        foot = status_label()
+        foot.halign = "center"
+        foot.text = "[color=" + MUTED + "]v" + VERSION + \
+            " · librats + MQTT-ретранслятор[/color]"
+        foot.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+        card.add_widget(foot)
+
+        root.add_widget(card)
+        return root
+
+    # ---------------------------------------------------------------- логика
+    def on_nick_text(self, instance, value):
+        nick = value.strip().lower()
+        if nick != value:
+            instance.text = nick
+            return
+        if not nick:
+            self.set_nick_status("Придумай ник и нажми «Продолжить»", "")
+        elif not NICK_RE.match(nick):
+            self.set_nick_status("3-20 символов: a-z, 0-9, _ , -", "bad")
+        else:
+            self.set_nick_status("Ник выглядит нормально", "ok")
+
+    def set_nick_status(self, text, kind=""):
+        color = {"ok": OK, "bad": BAD, "warn": WARN}.get(kind, MUTED)
+        self.nick_status.text = "[color=" + color + "]" + esc(text) + "[/color]"
+
+    def do_check(self):
+        nick = self.nick_input.text.strip().lower()
+        if not NICK_RE.match(nick):
+            self.set_nick_status("Ник: 3-20 символов a-z, 0-9, _ , -", "bad")
+            return
+        if self.backend.mqtt is None or not self.backend.mqtt.connected:
+            self.set_nick_status("Ретранслятор ещё подключается…", "warn")
+            return
+        self._nick_state = {"nick": nick, "done": False}
+        try:
+            self.backend.mqtt.publish(
+                MQTT_PREFIX + "/want/" + nick,
+                json.dumps({"f": self.backend.my_nick or ""}).encode("utf-8"),
+                qos=1)
+        except Exception:
+            pass
+        self.set_nick_status("Проверяю ник «" + nick + "»…", "")
+        Clock.schedule_once(self._nick_check_done, 3.0)
+
+    def _nick_check_done(self, dt):
+        st = self._nick_state
+        if st and not st.get("done"):
+            st["done"] = True
+            self.set_nick_status("Ник «" + st["nick"] + "» свободен", "ok")
+
+    def try_continue(self):
+        nick = self.nick_input.text.strip().lower()
+        if not NICK_RE.match(nick):
+            self.set_nick_status("Ник: 3-20 символов a-z, 0-9, _ , -", "bad")
+            return
+        st = self._nick_state
+        if st and st.get("nick") == nick and st.get("done") \
+                and "занят" in self.nick_status.text:
+            self.set_nick_status("Ник занят — выбери другой", "bad")
+            return
+        be = self.backend
+        be.my_nick = nick
+        save_json(CONFIG_PATH, {"nick": nick})
+        self._nick_state = None
+        self.set_nick_status("Запускаю сеть…", "ok")
+        # сеть могла уже быть готова (стартует при запуске приложения) —
+        # тогда сразу в чат; иначе ждём готовности в _wait_node
+        if be.ready:
+            self.on_registered()
+        elif self.sm.current != "chat":
+            Clock.schedule_interval(self._wait_node, 0.5)
+
+    def _wait_node(self, dt):
+        # ждём готовности сети после регистрации ника
+        if self.sm.current == "chat":
+            return False
+        if self.backend.ready and self.backend.my_nick:
+            self.on_registered()
+            return False
+        return True
+
+# ----------------------------------------------------------------------
+# UI: главный экран
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — главный экран: шапка (меню, аватар пира, имя, статус, звонок,
+# новый чат), лента сообщений, панель ввода.
+
+
+
+class ChatScreenMixin:
+    def build_chat_screen(self):
+        root = FloatLayout()
+        self.chat_root = root
+
+        main = BoxLayout(orientation="vertical")
+
+        # ---- шапка (тёмная панель с тонкой нижней границей)
+        header = BoxLayout(size_hint=(1, None), height=dp(62),
+                           padding=[dp(8), dp(8)], spacing=dp(8))
+        with header.canvas.before:
+            Color(*SURFACE)
+            self._hdr_bg = Rectangle(pos=header.pos, size=header.size)
+            Color(1, 1, 1, 0.05)
+            self._hdr_ln = Rectangle(pos=(header.x, header.y),
+                                     size=(header.width, dp(1)))
+        header.bind(
+            pos=lambda i, p: (setattr(self._hdr_bg, "pos", p),
+                              setattr(self._hdr_ln, "pos", (p[0], p[1]))),
+            size=lambda i, s: (setattr(self._hdr_bg, "size", s),
+                               setattr(self._hdr_ln, "size", (s[0], dp(1)))))
+
+        burger = icon_button("≡")
+        burger.bind(on_release=lambda i: self.toggle_drawer())
+        header.add_widget(burger)
+
+        # аватар активного чата (обновляется из update_title)
+        self.header_av_holder = AnchorLayout(size_hint=(None, 1), width=dp(44))
+        header.add_widget(self.header_av_holder)
+
+        # имя + статус соединения (как в Telegram)
+        tblock = BoxLayout(orientation="vertical", size_hint=(1, 1),
+                           spacing=dp(1))
+        self.chat_title = Label(markup=True, halign="left", valign="middle",
+                                text="[b]HEARYOU[/b]", color=TXT,
+                                font_size=dp(17), size_hint=(1, None),
+                                height=dp(24))
+        self.chat_title.bind(width=lambda i, w: setattr(
+            i, "text_size", (w, None)))
+        self.conn_label = status_label()
+        self.conn_label.text = "Подключение…"
+        tblock.add_widget(self.chat_title)
+        tblock.add_widget(self.conn_label)
+        header.add_widget(tblock)
+
+        call_btn = icon_button("Звонок", GREEN_BTN, width=dp(96),
+                               font=dp(14))
+        call_btn.bind(on_release=lambda i: self.start_call())
+        header.add_widget(call_btn)
+        main.add_widget(header)
+
+        # ---- лента сообщений
+        scroll = ScrollView(bar_width=dp(4), do_scroll_x=False,
+                            bar_color=(1, 1, 1, 0.15))
+        self.log_grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(3),
+                                   padding=[dp(10), dp(10)])
+        self.log_grid.bind(minimum_height=self.log_grid.setter("height"))
+        scroll.add_widget(self.log_grid)
+        main.add_widget(scroll)
+
+        # ---- панель ввода
+        input_row = BoxLayout(size_hint=(1, None), height=dp(62),
+                              padding=[dp(10), dp(8)], spacing=dp(8))
+        with input_row.canvas.before:
+            Color(*SURFACE)
+            self._inp_bg = Rectangle(pos=input_row.pos, size=input_row.size)
+            Color(1, 1, 1, 0.05)
+            self._inp_ln = Rectangle(pos=(input_row.x, input_row.top),
+                                     size=(input_row.width, dp(1)))
+        input_row.bind(
+            pos=lambda i, p: (setattr(self._inp_bg, "pos", p),
+                              setattr(self._inp_ln, "pos",
+                                      (p[0], p[1] + i.height - dp(1)))),
+            size=lambda i, s: (setattr(self._inp_bg, "size", s),
+                               setattr(self._inp_ln, "size", (s[0], dp(1)))))
+
+        # подсказка — только ASCII (без «…»): на части систем глиф «…» в
+        # TextInput рисуется как «?»; font_size задаём сразу при создании
+        self.msg_input = styled_input(hint_text="Сообщение...",
+                                      font_size=dp(16))
+        self.msg_input.bind(on_text_validate=lambda i: self.try_send())
+        self.msg_input.text = ""
+        input_row.add_widget(self.msg_input)
+
+        send = icon_button("»", ACCENT_BTN, width=dp(46))
+        send.bind(on_release=lambda i: self.try_send())
+        self.send_btn = send
+        input_row.add_widget(send)
+        main.add_widget(input_row)
+
+        root.add_widget(main)
+
+        # ---- модалка (состояние)
+        self.modal_open = False
+        self.modal_status = None
+        self._modal_widgets = []
+        self.menu_key = None
+
+        # ---- поле ника/адреса пира (живёт без родителя, использует модалка)
+        self.peer_input = styled_input(hint_text="ник или IP:PORT",
+                                       size_hint_y=None, height=dp(44))
+        self.peer_input.bind(on_text_validate=lambda i: self.try_connect())
+
+        # ---- выдвижная панель
+        self._build_drawer(root)
+        return root
+
+# ----------------------------------------------------------------------
+# UI: лента сообщений
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — лента чата: пузыри, заголовок с аватаром, кнопка отправки,
+# красивые пустые состояния.
+
+
+
+class ChatViewMixin:
+    # ---------------------------------------------------------------- пусто
+    def _empty_state(self, text):
+        box = BoxLayout(orientation="vertical", size_hint_y=None,
+                        height=dp(210), spacing=dp(14), padding=[0, dp(30)])
+        box.is_stub = True
+        top = AnchorLayout(size_hint=(1, None), height=dp(80))
+        top.add_widget(avatar_label("HY", dp(76)))
+        box.add_widget(top)
+        lb = hint_label(text)
+        box.add_widget(lb)
+        return box
+
+    def rebuild_messages(self):
+        grid = self.log_grid
+        grid.clear_widgets()
+        sess = self.backend.sessions.get(self.active_key) \
+            if self.active_key else None
+        if sess is None:
+            grid.add_widget(self._empty_state(
+                "Выбери чат в меню (≡) или создай новый\nкнопкой «+»"))
+            return
+        if not sess.messages:
+            grid.add_widget(self._empty_state(
+                "Здесь пока тихо — напиши первым"))
+            return
+        for row in sess.messages:
+            text, mine, _system, ts = (row + [0.0])[:4]
+            grid.add_widget(BubbleRow(text, mine, ts))
+        Clock.schedule_once(self._scroll_bottom, 0.05)
+
+    def add_bubble_now(self, key, text, mine, ts):
+        if self.active_key != key:
+            return
+        grid = self.log_grid
+        # убрать заглушку «нет сообщений»
+        if len(grid.children) == 1 and getattr(grid.children[0],
+                                               "is_stub", False):
+            grid.clear_widgets()
+        grid.add_widget(BubbleRow(text, mine, ts))
+        Clock.schedule_once(self._scroll_bottom, 0.05)
+
+    def _scroll_bottom(self, dt):
+        try:
+            self.log_grid.parent.scroll_y = 0.0
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------- шапка
+    def _update_header_avatar(self, sess):
+        holder = getattr(self, "header_av_holder", None)
+        if holder is None:
+            return
+        holder.clear_widgets()
+        if sess is not None:
+            holder.add_widget(
+                avatar_label(sess.nick, dp(38), online=sess.online))
+
+    def update_title(self):
+        be = self.backend
+        sess = be.sessions.get(self.active_key) if self.active_key else None
+        if sess is None:
+            self.chat_title.text = "[b]HEARYOU[/b]"
+        else:
+            dot = "[color=" + OK + "]●[/color] " if sess.online \
+                else "[color=" + MUTED + "]●[/color] "
+            self.chat_title.text = dot + "[b][color=" + FG + "]" \
+                                   + esc(sess.nick) + "[/color][/b]"
+        self._update_header_avatar(sess)
+
+    def update_send_btn(self):
+        be = self.backend
+        sess = be.sessions.get(self.active_key) if self.active_key else None
+        ok = sess is not None and (sess.online
+                                   or (be.mqtt is not None and be.mqtt.connected))
+        self.send_btn.disabled = not ok
+        self.send_btn.fill = (0.16, 0.44, 0.80, 1) if ok \
+            else (0.20, 0.24, 0.30, 1)
+        self.send_btn.color = (1, 1, 1, 1) if ok else (1, 1, 1, 0.35)
+
+# ----------------------------------------------------------------------
+# UI: действия пользователя
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — действия пользователя: подключение, отправка, статус-строка.
+
+
+
+class ComposeMixin:
+    def set_conn(self, text, kind=""):
+        color = {"ok": OK, "bad": BAD, "warn": WARN}.get(kind, MUTED)
+        self.conn_label.text = "[color=" + color + "]" + esc(text) + "[/color]"
+        if self.modal_open and self.modal_status is not None:
+            self.modal_status.text = self.conn_label.text
+
+    def copy_addr(self):
+        from kivy.core.clipboard import Clipboard
+        be = self.backend
+        addr = self.my_addr or be.my_addr()
+        self.my_addr = addr
+        if addr:
+            Clipboard.copy(addr)
+            self.set_conn("Адрес скопирован: " + addr, "ok")
+        else:
+            self.set_conn("Адрес пока неизвестен", "warn")
+
+    def try_connect(self):
+        text = self.peer_input.text if self.peer_input else ""
+        if not text.strip():
+            self.set_conn("Введи ник или IP:PORT", "warn")
+            return
+        res = self.backend.connect_to(text)
+        if res:
+            self.set_conn(res, "warn")
+            if ADDR_RE.match(text.strip().lower()):
+                # прямой dial по адресу при NAT часто не проходит —
+                # через 25 сек подскажем путь через ретранслятор
+                Clock.schedule_once(
+                    lambda dt: self._addr_dial_check(text), 25.0)
+
+    def _addr_dial_check(self, text):
+        try:
+            be = self.backend
+            if not any(s.online for s in be.sessions.values()):
+                self.set_conn("Напрямую не вышло (NAT). Открой «+ Новый чат» "
+                              "и введи НИК собеседника — свяжу через ретранслятор", "warn")
+        except Exception:
+            pass
+
+    def try_send(self):
+        text = self.msg_input.text.strip()
+        if not text:
+            return
+        if not self.active_key:
+            # молча не выходим: объясняем, почему ничего не ушло
+            # (иначе набранный текст навсегда застревает в поле)
+            self.set_conn("Сначала выбери чат (≡) или создай новый «+»", "warn")
+            return
+        self.msg_input.text = ""
+        self.backend.send_text(self.active_key, text)
+
+# ----------------------------------------------------------------------
+# UI: выдвижная панель
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — выдвижная панель: профиль, список чатов, новый чат.
+
+
+
+class DrawerMixin:
+    def _build_drawer(self, root):
+        w = dp(292)
+        self.drawer_w = w
+        d = BoxLayout(orientation="vertical", size_hint=(None, 1), width=w,
+                      pos=(-w, 0), padding=[dp(12), dp(12)], spacing=dp(10))
+        with d.canvas.before:
+            Color(*SURFACE)
+            self._drawer_bg = Rectangle(pos=d.pos, size=d.size)
+            Color(1, 1, 1, 0.06)
+            self._drawer_ln = Rectangle(pos=(w - dp(1), 0), size=(dp(1), 1))
+        d.bind(pos=lambda i, p: (setattr(self._drawer_bg, "pos", p),
+                                 setattr(self._drawer_ln, "pos",
+                                         (p[0] + i.width - dp(1), p[1]))),
+               size=lambda i, s: (setattr(self._drawer_bg, "size", s),
+                                  setattr(self._drawer_ln, "size",
+                                          (dp(1), s[1]))))
+        self.drawer = d
+
+        # ---- шапка профиля
+        dhead = BoxLayout(orientation="vertical", size_hint=(1, None),
+                          spacing=dp(6))
+        arow = BoxLayout(size_hint=(1, None), height=dp(60), spacing=dp(12))
+        av = avatar_label("", dp(52))
+        av.pos_hint = {"center_y": 0.5}
+        self.drawer_avatar = av.children[0]
+        arow.add_widget(av)
+        self.drawer_nick = Label(markup=True, text="[b]—[/b]",
+                                 color=(0.91, 0.93, 0.95, 1),
+                                 font_size=dp(18), halign="left",
+                                 valign="middle")
+        self.drawer_nick.bind(width=lambda i, w_: setattr(
+            i, "text_size", (w_, None)))
+        arow.add_widget(self.drawer_nick)
+        dhead.add_widget(arow)
+
+        self.drawer_nat = status_label()
+        self.drawer_nat.text = "Сеть: запуск…"
+        dhead.add_widget(self.drawer_nat)
+        brand = status_label()
+        brand.text = "[color=" + MUTED + "]HEARYOU v" + VERSION + "[/color]"
+        dhead.add_widget(brand)
+        d.add_widget(dhead)
+
+        addr_btn = styled_button("Скопировать мой адрес",
+                                 (0.24, 0.28, 0.34, 1),
+                                 size_hint=(1, None), height=dp(44),
+                                 font_size=dp(13), radius=dp(12))
+        addr_btn.bind(on_release=lambda i: self.copy_addr())
+        d.add_widget(addr_btn)
+
+        d.add_widget(divider())
+
+        # ---- список чатов
+        cap = status_label()
+        cap.text = "[b]ЧАТЫ[/b]"
+        cap.color = (0.42, 0.48, 0.55, 1)
+        d.add_widget(cap)
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3),
+                            bar_color=(1, 1, 1, 0.15))
+        self.chat_list_grid = GridLayout(cols=1, size_hint_y=None,
+                                         spacing=dp(4), padding=[0, dp(2)])
+        self.chat_list_grid.bind(minimum_height=self.chat_list_grid.setter(
+            "height"))
+        scroll.add_widget(self.chat_list_grid)
+        d.add_widget(scroll)
+
+        # ---- новый чат
+        self.new_chat_btn = styled_button("+  Новый чат", (0.16, 0.44, 0.80, 1),
+                                          size_hint=(1, None), height=dp(48),
+                                          font_size=dp(14), radius=dp(14))
+        self.new_chat_btn.bind(on_release=lambda i: self.new_chat())
+        d.add_widget(self.new_chat_btn)
+
+        root.add_widget(d)
+
+    # ---------------------------------------------------------------- открыть/закрыть
+    def toggle_drawer(self):
+        if self.drawer_open:
+            self.close_drawer()
+        else:
+            self.open_drawer()
+
+    def open_drawer(self):
+        self.refresh_chat_list()
+        self.drawer_open = True
+        Animation(x=0, d=0.18, t="out_quad").start(self.drawer)
+        if self._drawer_scrim is None:
+            self._drawer_scrim = Scrim(cb=self.close_drawer)
+            self.chat_root.add_widget(self._drawer_scrim)
+            # панель — поверх затемнения
+            self.chat_root.remove_widget(self.drawer)
+            self.chat_root.add_widget(self.drawer)
+
+    def close_drawer(self):
+        self.drawer_open = False
+        Animation(x=-self.drawer_w, d=0.18, t="out_quad").start(self.drawer)
+        if self._drawer_scrim is not None:
+            self.chat_root.remove_widget(self._drawer_scrim)
+            self._drawer_scrim.clear_widgets()
+            self._drawer_scrim = None
+
+    # ---------------------------------------------------------------- список
+    def refresh_chat_list(self):
+        grid = getattr(self, "chat_list_grid", None)
+        if grid is None:
+            return
+        be = self.backend
+        grid.clear_widgets()
+        sessions = sorted(be.sessions.values(), key=lambda s: -s.last_active)
+        if not sessions:
+            empty = hint_label("Пока нет чатов.\nНажми «+ Новый чат»")
+            empty.size_hint_y = None
+            empty.height = dp(90)
+            grid.add_widget(empty)
+            return
+        for s in sessions:
+            row = styled_button("", ROW if s.key != self.active_key
+                                else ROW_ACTIVE,
+                                size_hint_y=None, height=dp(64),
+                                radius=dp(14))
+            row.bind(on_release=lambda i, k=s.key: self.switch_chat(k))
+            inner = BoxLayout(padding=[dp(10), dp(8)], spacing=dp(10))
+            av = avatar_label(s.nick, dp(44), online=s.online)
+            av.pos_hint = {"center_y": 0.5}
+            inner.add_widget(av)
+
+            mid = BoxLayout(orientation="vertical", size_hint=(1, 1),
+                            spacing=dp(2))
+            nl = Label(markup=True, text="[b]" + esc(s.nick) + "[/b]",
+                       color=(0.91, 0.93, 0.95, 1), font_size=dp(15),
+                       halign="left", valign="middle", size_hint_y=None,
+                       height=dp(20))
+            nl.bind(width=lambda i, w_: setattr(i, "text_size", (w_, None)))
+            pl = Label(markup=True,
+                       text="[color=" + MUTED + "]" + esc(s.preview())
+                       + "[/color]",
+                       font_size=dp(12), halign="left", valign="middle",
+                       size_hint_y=None, height=dp(16))
+            pl.bind(width=lambda i, w_: setattr(i, "text_size", (w_, None)))
+            mid.add_widget(nl)
+            mid.add_widget(pl)
+            inner.add_widget(mid)
+
+            badge = Label(markup=True,
+                          text="[color=" + OK + "][b]" + str(s.unread)
+                          + "[/b][/color]" if s.unread else "",
+                          size_hint=(None, 1), width=dp(20), font_size=dp(14))
+            inner.add_widget(badge)
+
+            dots = styled_button("···", (0, 0, 0, 0),
+                                 size_hint=(None, 1), width=dp(34),
+                                 font_size=dp(18), radius=dp(10))
+            dots.color = (0.55, 0.62, 0.70, 1)
+            dots.bind(on_release=lambda i, k=s.key: self.open_chat_menu(k))
+            inner.add_widget(dots)
+
+            row.add_widget(inner)
+            grid.add_widget(row)
+
+    # ---------------------------------------------------------------- действия
+    def new_chat(self):
+        self.close_drawer()
+        self.open_new_chat()
+
+    def delete_chat(self, key):
+        self.close_drawer()
+        self.backend.delete_session(key)
+
+    def switch_chat(self, key):
+        self.active_key = key
+        sess = self.backend.sessions.get(key)
+        if sess is not None:
+            sess.unread = 0
+        # очистить поле ввода при смене чата (иначе чужой текст/«?» висят)
+        try:
+            self.msg_input.text = ""
+        except AttributeError:
+            pass
+        self.close_drawer()
+        self.update_title()
+        self.rebuild_messages()
+        self.update_send_btn()
+        self.refresh_chat_list()
+
+# ----------------------------------------------------------------------
+# UI: события сети
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — события сети → UI (вызываются через очередь из Backend).
+
+
+
+class EventsMixin:
+    def on_node_ready(self):
+        be = self.backend
+        # если ник уже известен (автологин или регистрация до готовности
+        # сети) — announce сразу, не ждём presence-цикл
+        try:
+            be._mqtt_publish_presence()
+        except Exception:
+            pass
+        self.my_id = be.own_id()
+        self.my_port = be.my_port
+        self.ready_since = time.time()
+        self._refresh_addr()
+        self.drawer_nat.text = be.nat_line()
+        self.drawer_nick.text = "[b]" + esc(be.my_nick or "—") + "[/b]"
+        self.drawer_avatar.text = (be.my_nick or "")[:1].upper()
+        if self._auto_login:
+            self.on_registered()
+        else:
+            self.set_nick_status("Сеть готова — проверь ник", "ok")
+
+    def _refresh_addr(self):
+        be = self.backend
+        self.my_addr = be.my_addr()
+
+    def on_node_failed(self, err):
+        self.set_conn("Сеть не запустилась — смотри консоль", "bad")
+
+    def on_registered(self):
+        self.sm.current = "chat"
+        # объявляем себя на ретрансляторе сразу (не ждём 45-секундный тик):
+        # это и presence, и подписка на want/<мой ник>
+        try:
+            self.backend._mqtt_publish_presence()
+        except Exception:
+            pass
+        self.drawer_avatar.text = (self.backend.my_nick or "")[:1].upper()
+        self.drawer_nick.text = "[b]" + esc(self.backend.my_nick) + "[/b]"
+        self.refresh_chat_list()
+        self.update_title()
+        self.update_send_btn()
+        self.set_conn("Сеть готова", "ok")
+
+    def on_new_msg(self, key, text, mine, ts):
+        be = self.backend
+        sess = be.sessions.get(key)
+        if sess is None:
+            return
+        if self.active_key == key:
+            self.add_bubble_now(key, text, mine, ts)
+            if not mine:
+                sess.unread = 0
+        elif not mine:
+            sess.unread += 1
+        self.refresh_chat_list()
+        if self.active_key == key:
+            self.update_title()
+            self.update_send_btn()
+
+    def on_chat_added(self, key):
+        self.refresh_chat_list()
+
+    def on_chat_renamed(self, key):
+        self.refresh_chat_list()
+        if self.active_key == key:
+            self.update_title()
+
+    def on_chat_merged(self, old_key, new_key):
+        if self.active_key == old_key:
+            self.active_key = new_key
+            self.rebuild_messages()
+        self.refresh_chat_list()
+        self.update_title()
+        self.update_send_btn()
+
+    def on_chat_removed(self, key):
+        if self.active_key == key:
+            self.active_key = None
+            self.rebuild_messages()
+            self.update_title()
+            self.update_send_btn()
+        self.refresh_chat_list()
+
+    def on_peer_online(self, key):
+        be = self.backend
+        sess = be.sessions.get(key)
+        if sess is None:
+            return
+        self.refresh_chat_list()
+        if self.active_key == key:
+            self.update_title()
+            self.update_send_btn()
+            if key.startswith("mqtt:"):
+                self.set_conn("Пир найден через ретранслятор — можно писать", "ok")
+            else:
+                self.set_conn("Подключено напрямую", "ok")
+        if self.modal_open:
+            self.close_modal()
+        if be.hunt and be.hunt.get("nick") == sess.nick:
+            be.stop_hunt()
+
+    def on_peer_offline(self, key):
+        self.refresh_chat_list()
+        if self.active_key == key:
+            self.update_title()
+            self.update_send_btn()
+            self.set_conn("Пир отключился", "bad")
+
+    def _net_tick(self, dt):
+        # раз в 2 сек обновляем статус сети в боковой панели:
+        # NAT + состояние ретранслятора (важно видеть, что брокер подключен)
+        try:
+            be = self.backend
+            self.drawer_nat.text = be.nat_line() + "\n" + be.mqtt_line()
+        except Exception:
+            pass
+
+    def on_dial_failed(self, address):
+        pass  # не спамим: hunt всё равно продолжает попытки
+
+    def on_hunt_found(self, nick, ok):
+        be = self.backend
+        if not ok:
+            self.set_conn("Пир «" + nick + "» не найден", "bad")
+            return
+        sess = be.find_by_nick(nick)
+        if sess is None:
+            return
+        if self.active_key != sess.key:
+            self.switch_chat(sess.key)
+        else:
+            self.update_title()
+            self.update_send_btn()
+        self.refresh_chat_list()
+        if self.modal_open:
+            self.close_modal()
+        self.set_conn("Пир найден — можно писать", "ok")
+
+# ----------------------------------------------------------------------
+# UI: карточка звонка
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — интерфейс звонков: карточка поверх чата (аватар, статус, кнопки).
+
+
+
+GREEN = (0.18, 0.48, 0.30, 1)
+RED = (0.55, 0.20, 0.22, 1)
+GRAY = (0.24, 0.28, 0.34, 1)
+
+
+class CallUiMixin:
+    # ---------------------------------------------------------------- старт
+    def start_call(self):
+        if self.call_open:
+            return
+        be = self.backend
+        key = self.active_key
+        sess = be.sessions.get(key) if key else None
+        if sess is None:
+            self.set_conn("Сначала выбери чат", "warn")
+            return
+        be.call_peer(key)
+
+    # ---------------------------------------------------------------- карточка
+    def _open_call_card(self, status_text):
+        # отменяем отложенное автозакрытие прошлой карточки (гонка таймеров)
+        if self._call_close_ev is not None:
+            try:
+                self._call_close_ev.cancel()
+            except Exception:
+                pass
+            self._call_close_ev = None
+        self._close_call_card()
+        widgets = []
+
+        scrim = Scrim(cb=lambda *a: None)   # блокирует касания к чату
+        self.chat_root.add_widget(scrim)
+        widgets.append(scrim)
+
+        be = self.backend
+        call = be.call or {}
+        sess = be.sessions.get(call.get("key"))
+        nick = sess.nick if sess else ""
+
+        card = BoxLayout(orientation="vertical", size_hint=(None, None),
+                         width=dp(300), height=dp(340),
+                         padding=[dp(18), dp(20)], spacing=dp(10))
+        card_bg(card, radius=(20,))
+        card.pos = ((self.chat_root.width - card.width) / 2.0,
+                    (self.chat_root.height - card.height) / 2.0)
+
+        av = avatar_label(nick, dp(84))
+        av.pos_hint = {"center_x": 0.5}
+        card.add_widget(Widget(size_hint_y=None, height=dp(6)))
+        card.add_widget(av)
+        card.add_widget(Widget(size_hint_y=None, height=dp(6)))
+
+        nick_lbl = Label(markup=True,
+                         text="[b]" + esc(nick) + "[/b]",
+                         color=(0.91, 0.93, 0.95, 1), font_size=dp(18),
+                         size_hint_y=None, height=dp(26))
+        card.add_widget(nick_lbl)
+
+        self.call_status = Label(markup=True, text=esc(status_text),
+                                 color=(0.50, 0.57, 0.64, 1),
+                                 font_size=dp(14), size_hint_y=None,
+                                 height=dp(22))
+        card.add_widget(self.call_status)
+
+        self.call_timer = Label(markup=True, text="",
+                                color=(0.70, 0.76, 0.82, 1),
+                                font_size=dp(13), size_hint_y=None,
+                                height=dp(20))
+        card.add_widget(self.call_timer)
+
+        # v2.0.0 HY-БАР: индикатор «запаса связи» — глубина джиттер-буфера.
+        # Показывает, сколько звука (кадров по 50 мс) лежит в баке: пока бар
+        # зелёный, краткие сбои сети вообще не слышны — звук играет из запаса.
+        lvl = BoxLayout(size_hint=(1, None), height=dp(10),
+                        padding=[dp(2), dp(3)])
+        with lvl.canvas.before:
+            Color(0, 0, 0, 0.40)
+            self._call_lvl_bg = RoundedRectangle(pos=lvl.pos, size=lvl.size,
+                                                 radius=(dp(3),))
+            self._call_lvl_col = Color(0.30, 0.80, 0.49, 1)
+            self._call_lvl = Rectangle(pos=lvl.pos, size=(0, dp(4)))
+        self._call_lvl_frac = 0.0
+        self._call_lvl_w = 0.0
+        lvl.bind(pos=self._lvl_sync, size=self._lvl_sync)
+        card.add_widget(lvl)
+        self._call_lvl_holder = lvl
+
+        self.call_btn_box = BoxLayout(size_hint=(1, None), height=dp(46),
+                                      spacing=dp(10))
+        card.add_widget(self.call_btn_box)
+
+        self.chat_root.add_widget(card)
+        widgets.append(card)
+
+        self._call_widgets = widgets
+        self.call_open = True
+        # сторож карточки: если звонок исчез из бэкенда, а событие потерялось —
+        # принудительно закрываем, чтобы карточка не висла вечно
+        if self._call_ui_watch is None:
+            self._call_ui_watch = Clock.schedule_interval(self._call_watch, 1.0)
+
+    def _call_watch(self, dt):
+        if not self.call_open:
+            return
+        if self.backend.call is None and self._call_close_ev is None:
+            self._close_call_card()
+
+    def _close_call_card(self):
+        if self._call_ui_watch is not None:
+            try:
+                self._call_ui_watch.cancel()
+            except Exception:
+                pass
+            self._call_ui_watch = None
+        if self._call_timer_ev is not None:
+            try:
+                self._call_timer_ev.cancel()
+            except Exception:
+                pass
+            self._call_timer_ev = None
+        for w in self._call_widgets:
+            p = w.parent
+            if p is not None:
+                p.remove_widget(w)
+            try:
+                w.clear_widgets()
+            except Exception:
+                pass
+        self._call_widgets = []
+        self.call_open = False
+        self._call_lvl = None
+        self._call_lvl_col = None
+        self._call_lvl_frac = 0.0
+        if self._call_close_ev is not None:
+            try:
+                self._call_close_ev.cancel()
+            except Exception:
+                pass
+            self._call_close_ev = None
+
+    def _set_call_buttons(self, state):
+        box = self.call_btn_box
+        box.clear_widgets()
+        self._mute_btn = None
+
+        def add(text, color, cb):
+            b = styled_button(text, color, size_hint=(1, 1), font_size=dp(13))
+            b.bind(on_release=cb)
+            box.add_widget(b)
+
+        if state == "in":
+            add("Ответить", GREEN, lambda i: self.backend.accept_call())
+            add("Отклонить", RED, lambda i: self.backend.reject_call())
+        elif state == "out":
+            add("Отменить", RED, lambda i: self.backend.hangup())
+        elif state == "active":
+            self._mute_btn = styled_button("Микрофон: вкл", GRAY,
+                                           size_hint=(1, 1), font_size=dp(13))
+            self._mute_btn.bind(on_release=lambda i: self._toggle_mute())
+            box.add_widget(self._mute_btn)
+            add("Завершить", RED, lambda i: self.backend.hangup())
+
+    # ---------------------------------------------------------------- события
+    def on_call_outgoing(self, key, cid):
+        self._open_call_card("Вызов…")
+        self._set_call_buttons("out")
+
+    def on_call_incoming(self, key, cid):
+        self._open_call_card("Входящий звонок")
+        self._set_call_buttons("in")
+
+    def on_call_active(self, key, cid):
+        if not self.call_open:
+            self._open_call_card("Соединено")
+        self.call_status.text = "[color=" + OK + "]Соединено[/color]"
+        self._set_call_buttons("active")
+        if self._call_timer_ev is None:
+            self._call_timer_ev = Clock.schedule_interval(self._call_tick, 1.0)
+
+    def on_call_ended(self, key, why):
+        if self.call_open:
+            self.call_status.text = esc(why)
+            self._call_close_ev = Clock.schedule_once(
+                lambda dt: self._close_call_card(), 1.2)
+        else:
+            self.set_conn(why, "warn")
+
+    def on_call_status(self, text, kind=""):
+        if self.call_open and self.call_status is not None:
+            # ошибки (нет микрофона, нет звука) — крупно и красно, чтобы их
+            # видно было
+            self.call_status.color = ((0.95, 0.45, 0.45, 1) if kind == "bad"
+                                      else (0.50, 0.57, 0.64, 1))
+            self.call_status.text = esc(text)
+        else:
+            self.set_conn(text, kind)
+
+    # ---------------------------------------------------------------- кнопки
+    def _toggle_mute(self):
+        mute = self.backend.toggle_mute()
+        if self._mute_btn is not None:
+            self._mute_btn.text = "Микрофон: выкл" if mute else "Микрофон: вкл"
+            self._mute_btn.fill = RED if mute else GRAY
+
+    def _lvl_sync(self, i, _v=None):
+        # v2.0.0: геометрия HY-БАРа следует за раскладкой карточки
+        bg = getattr(self, "_call_lvl_bg", None)
+        fr = getattr(self, "_call_lvl", None)
+        if bg is None or fr is None:
+            return
+        bg.pos = i.pos
+        bg.size = i.size
+        self._call_lvl_w = max(i.width - dp(4), 0.0)
+        fr.pos = (i.x + dp(2), i.y + dp(3))
+        fr.size = (self._call_lvl_w * self._call_lvl_frac, dp(4))
+
+    def _call_tick(self, dt):
+        call = self.backend.call
+        if call is None or call.get("state") != "active" \
+                or not call.get("started"):
+            return
+        s = int(time.time() - call["started"])
+        if self.call_timer is not None:
+            self.call_timer.text = "%02d:%02d" % (s // 60, s % 60)
+        # v2.0.0 HY-БАР: сколько кадров (по 50 мс) ждёт в джиттер-буфере.
+        # Зелёный >= 6 кадров (300 мс), жёлтый >= 2, красный — бак пуст.
+        fr = getattr(self, "_call_lvl", None)
+        if fr is not None:
+            audio = call.get("audio")
+            depth = 0
+            if audio is not None:
+                oq = getattr(audio, "_out_q", None)
+                if oq is not None:
+                    depth = len(oq) + len(getattr(audio, "_residual",
+                                                  b"")) // FRAME
+            self._call_lvl_frac = max(0.0, min(1.0, depth / 12.0))
+            if depth >= 6:
+                self._call_lvl_col.rgba = (0.30, 0.80, 0.49, 1)
+            elif depth >= 2:
+                self._call_lvl_col.rgba = (0.94, 0.71, 0.16, 1)
+            else:
+                self._call_lvl_col.rgba = (1.0, 0.42, 0.42, 1)
+            fr.size = (self._call_lvl_w * self._call_lvl_frac, dp(4))
+
+# ----------------------------------------------------------------------
+# UI: модальные окна
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — модальные окна: новый чат, меню чата, профиль пира.
+
+
+
+class ModalMixin:
+    # ---------------------------------------------------------------- каркас
+    def _show_modal(self, title, rows):
+        self.close_modal()
+
+        widgets = []
+        scrim = Scrim(cb=self.close_modal)
+        self.chat_root.add_widget(scrim)
+        widgets.append(scrim)
+
+        card = BoxLayout(orientation="vertical", size_hint=(None, None),
+                         width=dp(330), padding=[dp(16), dp(14)],
+                         spacing=dp(10))
+        card_bg(card, radius=(16,))
+
+        tlb = Label(markup=True, text="[b][color=" + FG + "]"
+                    + esc(title) + "[/color][/b]",
+                    font_size=dp(17), halign="left", valign="middle",
+                    size_hint_y=None, height=dp(24))
+        tlb.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+        card.add_widget(tlb)
+
+        total = dp(24) + dp(28)
+        for w in rows:
+            p = w.parent
+            if p is not None:
+                p.remove_widget(w)
+            card.add_widget(w)
+            total += w.height + dp(10)
+        card.height = total
+        card.pos = ((self.chat_root.width - card.width) / 2.0,
+                    (self.chat_root.height - card.height) / 2.0)
+        self.chat_root.add_widget(card)
+        widgets.append(card)
+
+        self._modal_widgets = widgets
+        self.modal_open = True
+        # высоты строк (статусы) подгоняются после первого кадра — пересчитаем
+        Clock.schedule_once(lambda dt: self._fit_modal(card, tlb, rows), 0)
+        Clock.schedule_once(lambda dt: self._fit_modal(card, tlb, rows), 0.1)
+
+    def _fit_modal(self, card, tlb, rows):
+        if not self.modal_open or card not in self._modal_widgets:
+            return
+        h = tlb.height + dp(28)
+        for w in rows:
+            h += w.height + dp(10)
+        card.height = h
+        card.pos = ((self.chat_root.width - card.width) / 2.0,
+                    (self.chat_root.height - card.height) / 2.0)
+
+    def close_modal(self):
+        for w in self._modal_widgets:
+            p = w.parent
+            if p is not None:
+                p.remove_widget(w)
+            try:
+                w.clear_widgets()
+            except Exception:
+                pass
+        self._modal_widgets = []
+        self.modal_open = False
+        self.modal_status = None
+
+    def _modal_btn(self, text, color, cb):
+        b = styled_button(text, color, size_hint=(1, None), height=dp(44),
+                          font_size=dp(13))
+        b.bind(on_release=cb)
+        return b
+
+    # ---------------------------------------------------------------- новый чат
+    def open_new_chat(self):
+        if self.call_open:
+            return
+        self.peer_input.text = ""
+        self.peer_input.size_hint_y = None
+        self.peer_input.height = dp(44)
+
+        status = status_label()
+        status.text = "Ник (a-z0-9_-) или IP:PORT"
+        self.modal_status = status
+
+        row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        row.add_widget(self._modal_btn("Открыть", (0.16, 0.44, 0.80, 1),
+                                       lambda i: self.try_connect()))
+        row.add_widget(self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+                                       lambda i: self.close_modal()))
+        self._show_modal("Новый чат", [self.peer_input, status, row])
+
+    # ---------------------------------------------------------------- меню чата
+    def open_chat_menu(self, key):
+        if self.call_open:
+            return
+        self.menu_key = key
+        rows = [
+            self._modal_btn("Профиль", (0.24, 0.28, 0.34, 1),
+                            lambda i: self.open_profile(key)),
+            self._modal_btn("Переподключиться", (0.16, 0.44, 0.80, 1),
+                            lambda i: self.menu_reconnect(key)),
+            self._modal_btn("Удалить чат", (0.55, 0.20, 0.22, 1),
+                            lambda i: self.menu_delete(key)),
+            self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+                            lambda i: self.close_modal()),
+        ]
+        sess = self.backend.sessions.get(key)
+        nick = sess.nick if sess else key
+        self._show_modal("Чат: " + nick, rows)
+
+    def menu_reconnect(self, key):
+        self.close_modal()
+        be = self.backend
+        sess = be.sessions.get(key)
+        nick = key[5:] if key.startswith("mqtt:") \
+            else (sess.nick if sess else "")
+        be.stop_hunt()
+        if nick:
+            be.start_hunt(nick)
+            self.set_conn("Переподключение к «" + nick + "»…", "warn")
+        else:
+            self.set_conn("Не знаю адрес этого пира", "bad")
+
+    def menu_delete(self, key):
+        self.close_modal()
+        self.delete_chat(key)
+
+    # ---------------------------------------------------------------- профиль
+    def open_profile(self, key):
+        be = self.backend
+        sess = be.sessions.get(key)
+        nick = sess.nick if sess else key
+        if sess is not None and sess.online:
+            st = "в сети (" + (sess.last_mode or "p2p") + ")"
+            col = OK
+        else:
+            st = "не в сети"
+            col = BAD
+        pid = sess.peer_id if sess is not None else ""
+        addr = ""
+        try:
+            if sess is not None and sess.online and be.node is not None \
+                    and not key.startswith("mqtt:"):
+                addr = getattr(be.node.peer_info(pid), "address", "") or ""
+        except Exception:
+            addr = ""
+        if not addr:
+            peers = load_json(PEERS_PATH, {})
+            e = peers.get(nick) or {}
+            addr = str(e.get("addr") or "")
+
+        info = status_label()
+        info.text = ("[b]Ник:[/b] " + esc(nick)
+                     + "\n[b]Статус:[/b] [color=" + col + "]" + esc(st)
+                     + "[/color]"
+                     + "\n[b]ID:[/b] " + esc(short_id(pid))
+                     + "\n[b]Адрес:[/b] " + (esc(addr) if addr else "неизвестен"))
+
+        row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        row.add_widget(self._modal_btn("Копировать адрес", (0.24, 0.28, 0.34, 1),
+                                       lambda i: self._copy_peer_addr(addr)))
+        row.add_widget(self._modal_btn("Закрыть", (0.24, 0.28, 0.34, 1),
+                                       lambda i: self.close_modal()))
+        self.close_modal()
+        self._show_modal("Профиль", [info, row])
+
+    def _copy_peer_addr(self, addr):
+        from kivy.core.clipboard import Clipboard
+        if addr:
+            Clipboard.copy(addr)
+            self.close_modal()
+            self.set_conn("Адрес скопирован: " + addr, "ok")
+        else:
+            self.set_conn("Адрес пока неизвестен", "warn")
+
+# ----------------------------------------------------------------------
+# UI: приложение
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — приложение: экраны, цикл событий, состояние UI.
+
+
+
+
+class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
+                 ComposeMixin, ModalMixin, CallUiMixin, EventsMixin, App):
+    def build(self):
+        Window.clearcolor = (0.09, 0.11, 0.14, 1)
+        try:
+            Window.softinput_mode = "below_target"
+        except Exception:
+            pass
+
+        self.my_id = ""
+        self.my_port = 0
+        self.my_addr = ""
+        self.ready_since = 0.0
+        self.check_seq = 0
+        self.nick_ev = None
+        self._nick_state = None
+        self.active_key = None
+        self.drawer_open = False
+        self._drawer_scrim = None
+        self.modal_open = False
+        self.modal_status = None
+        self._modal_widgets = []
+        self.menu_key = None
+        self.call_open = False
+        self._call_widgets = []
+        self._call_timer_ev = None
+        self._call_close_ev = None
+        self._call_ui_watch = None
+        self._mute_btn = None
+        self._call_lvl = None
+        self._call_lvl_col = None
+        self._call_lvl_bg = None
+        self._call_lvl_frac = 0.0
+        self._call_lvl_w = 0.0
+
+        cfg = load_json(CONFIG_PATH, {})
+        nick = str(cfg.get("nick") or "")
+        self._auto_login = bool(NICK_RE.match(nick))
+
+        self.backend = Backend(self)
+        if self._auto_login:
+            # КРИТИЧНО: при автологине ник из конфига сразу в бэкенд.
+            # Без этого my_nick остаётся "" — ретранслятор «подключен»,
+            # но глухой: нет presence, нет подписки на want, E2E-ключ
+            # строится от пустого ника и пир не может расшифровать.
+            self.backend.my_nick = nick
+
+        from kivy.uix.screenmanager import Screen, ScreenManager
+        sm = ScreenManager()
+        self.sm = sm
+        reg = Screen(name="reg")
+        reg.add_widget(self.build_reg_screen())
+        sm.add_widget(reg)
+        chat = Screen(name="chat")
+        chat.add_widget(self.build_chat_screen())
+        sm.add_widget(chat)
+        sm.current = "chat" if self._auto_login else "reg"
+
+        Clock.schedule_interval(self._drain, 0.05)
+        Clock.schedule_interval(self._net_tick, 2.0)
+        self.backend.start()
+        return sm
+
+    def _drain(self, dt):
+        self.backend.drain(dt)
+
+    def on_stop(self):
+        try:
+            self.backend.shutdown()
+        except Exception:
+            pass
+
+# ------------------------------------------------------------------ ЗАПУСК
+
+print("HEARYOU v" + VERSION + ": старт")
+
+if IMPORT_ERROR:
+    print("Не удалось загрузить librats:")
+    print(IMPORT_ERROR)
+    try:
+        with open(os.path.join(os.path.expanduser("~"), "hearyou_error.txt"),
+                  "w", encoding="utf-8") as fp:
+            fp.write(IMPORT_ERROR)
+    except Exception:
+        pass
+    try:
+        input("[Нажми Enter чтобы закрыть] ")
+    except Exception:
+        pass
+    raise SystemExit(1)
+
+try:
+    HearyouApp().run()
+except BaseException:
+    err = traceback.format_exc()
+    print("HEARYOU: ОШИБКА:")
+    print(err)
+    try:
+        with open(os.path.join(os.path.expanduser("~"), "hearyou_error.txt"),
+                  "w", encoding="utf-8") as fp:
+            fp.write(err)
+    except Exception:
+        pass
+    try:
+        input("[Нажми Enter чтобы закрыть] ")
+    except Exception:
+        pass
