@@ -25,19 +25,23 @@
 ## 2. Пакеты
 
 ```bash
-pkg update -y && pkg upgrade -y
 pkg install -y python git clang make pkg-config binutils ninja \
-  ffmpeg pulseaudio portaudio rust python-cython x11-repo
-termux-setup-storage
+  ffmpeg pulseaudio portaudio rust
 ```
 
-Пакеты `sdl2*` и `termux-x11-nightly` лежат в x11-repo — после его установки
-нужно ОБНОВИТЬ индексы, иначе будет «Unable to locate package»:
+Внимание: `pkg install` атомарен — один неверный пакет отменяет ВСЮ установку.
+Поэтому команды дробим и ставим по источникам. Cython в репозиториях Termux
+нет — он поставится сам через pip на шаге 3.
 
 ```bash
+termux-setup-storage
+pkg install -y x11-repo
 pkg update -y
-pkg install -y sdl2 sdl2_image sdl2_mixer sdl2_ttf termux-x11-nightly
+pkg install -y sdl2 sdl2-image sdl2-mixer sdl2-ttf termux-x11-nightly
 ```
+
+Если какой-то пакет всё ещё «Unable to locate» — найдите точное имя командой
+`pkg search sdl2` / `pkg search termux-x11` (имена периодически меняются).
 
 Разрешение на микрофон: Настройки Android → Приложения → Termux →
 Разрешения → Микрофон → «Разрешить» (обязательно, иначе `module-sles-source`
