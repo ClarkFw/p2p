@@ -66,7 +66,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.4.3"
+VERSION = "2.5.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -2073,6 +2073,27 @@ class SessionsMixin:
             self.post(self.app.on_chat_renamed, key)
         return sess
 
+    def restore_sessions(self):
+        """Восстановить чаты в боковой панели из сохранённой истории."""
+        hist = load_json(HISTORY_PATH, {})
+        for key, rows in list(hist.items()):
+            if (not key or key in self.sessions
+                    or not isinstance(rows, list) or not rows):
+                continue
+            nick = key[5:] if key.startswith("mqtt:") \
+                else self._nick_from_peers(key)
+            try:
+                sess = Session(self, key, nick or None)
+            except Exception:
+                continue
+            try:
+                last = rows[-1]
+                if isinstance(last, list) and len(last) == 4:
+                    sess.last_active = float(last[3]) or sess.last_active
+            except Exception:
+                pass
+            self.sessions[key] = sess
+
     def find_by_nick(self, nick):
         nick = (nick or "").strip().lower()
         for sess in self.sessions.values():
@@ -2214,6 +2235,10 @@ class MessagingMixin:
             return
         text = (text or "").strip()
         if not text:
+            return
+        if not sess.online:
+            self.post(self.app.set_conn,
+                      "Собеседник не подключён — писать нельзя", "warn")
             return
         mid = os.urandom(8).hex()
         payload = {"id": mid, "text": text, "ts": time.time()}
@@ -3932,12 +3957,17 @@ class ChatViewMixin:
     def update_send_btn(self):
         be = self.backend
         sess = be.sessions.get(self.active_key) if self.active_key else None
-        ok = sess is not None and (sess.online
-                                   or (be.mqtt is not None and be.mqtt.connected))
+        ok = sess is not None and sess.online
         self.send_btn.disabled = not ok
         self.send_btn.fill = (0.16, 0.44, 0.80, 1) if ok \
             else (0.20, 0.24, 0.30, 1)
         self.send_btn.color = (1, 1, 1, 1) if ok else (1, 1, 1, 0.35)
+        try:
+            self.msg_input.disabled = not ok
+            self.msg_input.hint_text = ("Сообщение..."
+                                        if ok else "Собеседник не подключён")
+        except AttributeError:
+            pass
 
 # ----------------------------------------------------------------------
 # UI: действия пользователя
@@ -3996,6 +4026,10 @@ class ComposeMixin:
             # молча не выходим: объясняем, почему ничего не ушло
             # (иначе набранный текст навсегда застревает в поле)
             self.set_conn("Сначала выбери чат (≡) или создай новый «+»", "warn")
+            return
+        sess = self.backend.sessions.get(self.active_key)
+        if sess is None or not sess.online:
+            self.set_conn("Собеседник не подключён — писать нельзя", "warn")
             return
         self.msg_input.text = ""
         self.backend.send_text(self.active_key, text)
@@ -4248,6 +4282,7 @@ class EventsMixin:
             pass
         self.drawer_avatar.text = (self.backend.my_nick or "")[:1].upper()
         self.drawer_nick.text = "[b]" + esc(self.backend.my_nick) + "[/b]"
+        self.backend.restore_sessions()
         self.refresh_chat_list()
         self.update_title()
         self.update_send_btn()
@@ -4414,12 +4449,22 @@ class CallUiMixin:
         av.pos_hint = {"center_x": 0.5}
         self._call_av = av
         self._call_av_size = dp(120) if phone else dp(84)
-        self._vid_img = Image(fit_mode="fill",
-                              size_hint=(1, None), height=dp(1),
-                              opacity=0)
+        self._call_card = card
+        vbox = BoxLayout(size_hint=(1, None), height=dp(1), opacity=0,
+                         padding=[dp(2)])
+        with vbox.canvas.before:
+            Color(0.04, 0.06, 0.09, 1)
+            self._vid_bg = RoundedRectangle(pos=vbox.pos, size=vbox.size,
+                                            radius=(dp(14),))
+            Color(0.30, 0.80, 0.49, 0.85)
+            self._vid_border = Line(rounded_rectangle=(0, 0, 1, 1, dp(14)),
+                                    width=dp(1.2))
+        vbox.bind(pos=self._vid_geom, size=self._vid_geom)
+        self._vid_img = Image(fit_mode="contain")
+        self._vid_box = vbox
         self._vid_shown = False
         card.add_widget(Widget(size_hint_y=None, height=dp(6)))
-        card.add_widget(self._vid_img)
+        card.add_widget(vbox)
         card.add_widget(av)
         card.add_widget(Widget(size_hint_y=None, height=dp(6)))
 
@@ -4519,10 +4564,13 @@ class CallUiMixin:
             self._call_close_ev = None
         self._vid_shown = False
         self._cam_ui_on = False
+        vbox = getattr(self, "_vid_box", None)
+        if vbox is not None:
+            vbox.opacity = 0
+            vbox.height = dp(1)
         if getattr(self, "_vid_img", None) is not None:
-            self._vid_img.opacity = 0
             self._vid_img.texture = None
-            self._vid_img.height = dp(1)
+        self._call_card = None
         self._keep_screen_on(False)
 
     def _set_call_buttons(self, state):
@@ -4686,11 +4734,13 @@ class CallUiMixin:
         self._cam_ui_on = bool(on)
         if not on and getattr(self, "_vid_shown", False):
             self._vid_shown = False
+            vbox = getattr(self, "_vid_box", None)
+            if vbox is not None:
+                vbox.opacity = 0
+                vbox.height = dp(1)
             img = getattr(self, "_vid_img", None)
             if img is not None:
-                img.opacity = 0
                 img.texture = None
-                img.height = dp(1)
             av = getattr(self, "_call_av", None)
             d = getattr(self, "_call_av_size", None)
             if av is not None and d:
@@ -4714,13 +4764,35 @@ class CallUiMixin:
             return
         if not self._vid_shown:
             self._vid_shown = True
-            img.height = getattr(self, "_call_av_size", dp(120))
-            img.opacity = 1
+            vbox = getattr(self, "_vid_box", None)
+            if vbox is None:
+                return
+            inner_w = max(vbox.width - dp(4), dp(10))
+            h = min(inner_w * 3.0 / 4.0, dp(230))
+            vbox.height = h + dp(4)
+            vbox.opacity = 1
             av = getattr(self, "_call_av", None)
+            d = getattr(self, "_call_av_size", dp(120))
             if av is not None:
                 av.opacity = 0
                 av.size_hint = (None, None)
                 av.size = (av.width, 0)
+            card = getattr(self, "_call_card", None)
+            if card is not None and h + dp(4) > d:
+                card.height = min(card.height + (h + dp(4) - d),
+                                  self.chat_root.height - dp(24))
+                card.pos = ((self.chat_root.width - card.width) / 2.0,
+                            (self.chat_root.height - card.height) / 2.0)
+            self._vid_geom(vbox)
+
+    def _vid_geom(self, i, _v=None):
+        bg = getattr(self, "_vid_bg", None)
+        ln = getattr(self, "_vid_border", None)
+        if bg is not None:
+            bg.pos = i.pos
+            bg.size = i.size
+        if ln is not None:
+            ln.rounded_rectangle = (i.x, i.y, i.width, i.height, dp(14))
 
     def _lvl_sync(self, i, _v=None):
         # v2.0.0: геометрия HY-БАРа следует за раскладкой карточки
