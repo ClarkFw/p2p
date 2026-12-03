@@ -66,7 +66,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -3094,11 +3094,25 @@ class CallMixin:
             return
         cap = None
         try:
-            cap = cv2.VideoCapture(0)
-            ok, _f = cap.read()
-            if not ok:
+            for idx in (0, 1):
+                for be_name, be in (
+                        ("DSHOW", getattr(cv2, "CAP_DSHOW", 700)),
+                        ("MSMF", getattr(cv2, "CAP_MSMF", 1400)),
+                        ("ANY", getattr(cv2, "CAP_ANY", 0))):
+                    try:
+                        cap = cv2.VideoCapture(idx, be)
+                        if cap.read()[0]:
+                            break
+                        cap.release()
+                        cap = None
+                    except Exception:
+                        cap = None
+                if cap is not None:
+                    break
+            if cap is None:
                 self.post(self.app.on_call_status,
-                          "Камера не открылась (занята?)", "bad")
+                          "Камера не открылась (занята или нет доступа)",
+                          "bad")
                 return
             mqtt = str(call.get("key", "")).startswith("mqtt:")
             interval = 1.0 / (VID_FPS_MQTT if mqtt else VID_FPS_P2P)
@@ -4376,7 +4390,7 @@ class CallUiMixin:
         av.pos_hint = {"center_x": 0.5}
         self._call_av = av
         self._call_av_size = dp(120) if phone else dp(84)
-        self._vid_img = Image(allow_stretch=True, keep_ratio=False,
+        self._vid_img = Image(fit_mode="fill",
                               size_hint=(1, None), height=dp(1),
                               opacity=0)
         self._vid_shown = False
