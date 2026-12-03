@@ -161,6 +161,24 @@ paplay test.wav                               # должно проиграть 
 STUN/UDP заблокирован), звонок автоматически продолжится по обычному
 HD-PCM транспорту, ничего не сломается.
 
+## 7. librats (прямой P2P) — сборка из исходников
+
+`pip install librats` под Android не ставится (готовые сборки — только
+Windows/macOS/Linux-glibc). Биндинг — чистый ctypes, поэтому достаточно
+собрать нативную `librats.so`:
+
+```bash
+pkg install -y cmake git
+git clone https://github.com/librats/librats.git ~/librats
+cd ~/librats/python
+python build.py --build-native
+pip install -e .
+python -c "from librats_py import RatsNode; print('librats OK')"
+```
+
+Сборка занимает 10–20 минут. Без librats приложение работает в
+MQTT-режиме (чаты и звонки через релей), с ним — добавляется прямой P2P.
+
 ## Быстрые клавиши Termux
 
 * `termux-wake-lock` — не дать Android уснуть во время звонка.
