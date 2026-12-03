@@ -1,0 +1,87 @@
+# HEARYOU в Termux (Android): WebRTC + полный дуплексный звук
+
+В Pydroid 3 библиотеки aiortc/av поставить нельзя (нет нативных сборок под Android),
+поэтому полноценный WebRTC на телефоне доступен через **Termux** — там всё собирается
+из исходников. Скрипт менять не нужно: он сам находит sounddevice (через PulseAudio)
+и aiortc и включает WebRTC.
+
+Как это устроено в Termux:
+
+* **Звук** — PulseAudio с модулями `module-sles-sink` (динамик) и
+  `module-sles-source` (микрофон) через OpenSL ES; `sounddevice` (PortAudio)
+  работает поверх PulseAudio.
+* **GUI** — Kivy запускается в Termux:X11 (или VNC).
+* **WebRTC** — aiortc собирается из исходников против ffmpeg из репозитория Termux.
+
+> Ограничения: звук через `module-sles-*` работает на Android 15 и ниже
+> (на Android 16 sink временно сломан — termux-packages#27978); на 32-битных
+> устройствах микрофон через PulseAudio может не заработать.
+
+## 1. Установка Termux
+
+Ставьте Termux **из F-Droid** или с GitHub (termux/termux-app releases) —
+версия из Play Store устарела и не умеет собирать пакеты.
+
+## 2. Пакеты
+
+```bash
+pkg update -y && pkg upgrade -y
+pkg install -y python git clang make pkg-config binutils ninja \
+  ffmpeg pulseaudio portaudio rust cython \
+  sdl2 sdl2_image sdl2_mixer sdl2_ttf \
+  x11-repo termux-x11-nightly
+termux-setup-storage
+```
+
+Разрешение на микрофон: Настройки Android → Приложения → Termux →
+Разрешения → Микрофон → «Разрешить» (обязательно, иначе `module-sles-source`
+вернёт тишину).
+
+## 3. Python-зависимости
+
+```bash
+pip install kivy sounddevice aiortc
+```
+
+Сборка aiortc/av/cryptography идёт из исходников — это нормально и может
+занять 20–40 минут. Если что-то не собралось — проверьте, что установлены
+`ffmpeg`, `clang`, `pkg-config`, `rust`, `cython` из шага 2.
+
+## 4. Запуск перед каждым сеансом
+
+```bash
+termux-wake-lock
+pulseaudio --start \
+  --load="module-sles-sink" \
+  --load="module-sles-source" \
+  --exit-idle-time=-1
+termux-x11 :0 &
+export DISPLAY=:0
+python hearyou_single.py
+```
+
+После `termux-x11 :0 &` откройте приложение **Termux:X11** — там появится окно HEARYOU.
+
+Проверка звука без звонка:
+
+```bash
+pacmd list-sources | grep -E "name:|OpenSL"   # должен быть OpenSL ES источник (микрофон)
+parecord --channels=1 --rate=16000 --format=s16le test.wav   # скажите что-нибудь, Ctrl+C
+paplay test.wav                               # должно проиграть ваш голос
+```
+
+## 5. Проверка WebRTC
+
+1. Обе стороны — v2.2.0+, на ПК установлен `pip install aiortc`.
+2. Позвоните с ПК на телефон (Termux).
+3. В статусе обеих сторон появится «WebRTC: соединено (Opus + шифрование)» —
+   голос идёт напрямую P2P через Opus/DTLS-SRTP, а не через PCM-канал.
+
+Если статуса нет — WebRTC не согласился (нет aiortc с одной стороны или
+STUN/UDP заблокирован), звонок автоматически продолжится по обычному
+HD-PCM транспорту, ничего не сломается.
+
+## Быстрые клавиши Termux
+
+* `termux-wake-lock` — не дать Android уснуть во время звонка.
+* Громкость+Q → выйти из сессии; громкость+K → переключить клавиатуру.
