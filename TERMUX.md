@@ -47,17 +47,31 @@ pkg install -y sdl2 sdl2-image sdl2-mixer sdl2-ttf termux-x11-nightly
 Разрешения → Микрофон → «Разрешить» (обязательно, иначе `module-sles-source`
 вернёт тишину).
 
-## 3. Python-зависимости
+## 3. Kivy — готовый пакет из TUR-репозитория
+
+Не собирайте kivy через pip: под Python 3.14 в Termux его сборка ломается
+(`determine_gl_flags ... TypeError: NoneType`). В TUR (Termux User Repository)
+есть предсобранный пакет:
 
 ```bash
-pip install kivy sounddevice aiortc
+pkg install -y tur-repo
+pkg update -y
+pkg install -y python-kivy
+```
+
+Проверка: `python -c "import kivy; print(kivy.__version__)"`
+
+## 4. Остальные Python-зависимости (aiortc собирается, 20–40 минут)
+
+```bash
+pip install sounddevice aiortc
 ```
 
 Сборка aiortc/av/cryptography идёт из исходников — это нормально и может
 занять 20–40 минут. Если что-то не собралось — проверьте, что установлены
 `ffmpeg`, `clang`, `pkg-config`, `rust`, `cython` из шага 2.
 
-## 4. Запуск перед каждым сеансом
+## 5. Запуск перед каждым сеансом
 
 ```bash
 termux-wake-lock
@@ -80,7 +94,7 @@ parecord --channels=1 --rate=16000 --format=s16le test.wav   # скажите ч
 paplay test.wav                               # должно проиграть ваш голос
 ```
 
-## 5. Проверка WebRTC
+## 6. Проверка WebRTC
 
 1. Обе стороны — v2.2.0+, на ПК установлен `pip install aiortc`.
 2. Позвоните с ПК на телефон (Termux).
