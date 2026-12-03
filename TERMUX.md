@@ -83,6 +83,27 @@ pip install sounddevice aiortc
 Во время сборки держите termux-wake-lock и не сворачивайте Termux надолго —
 Android может убить компиляцию при нехватке памяти.
 
+### Если cryptography падает при импорте (cannot locate symbol "PyModule_Type")
+
+Известный баг: pip-сборка cryptography (Rust/abi3) не линкуется с libpython,
+что на Android запрещено. pip-версию заменяем на Termux-овский пакет:
+
+```bash
+pip uninstall -y cryptography
+pkg install -y python-cryptography
+python -c "import aiortc; print('WebRTC OK')"
+```
+
+Если пакета нет (`pkg search cryptography` пуст) — обходной путь через предзагрузку
+libpython при запуске приложения:
+
+```bash
+LD_PRELOAD=$PREFIX/lib/libpython3.14.so python hearyou_single.py
+```
+
+Также безвредно предупреждение google_crc32c про pure-python реализацию —
+просто чуть медленнее, на звонок не влияет.
+
 Сборка aiortc/av/cryptography идёт из исходников — это нормально и может
 занять 20–40 минут. Если что-то не собралось — проверьте, что установлены
 `ffmpeg`, `clang`, `pkg-config`, `rust`, `cython` из шага 2.
