@@ -16,8 +16,10 @@
 # На ПК тоже можно запускать напрямую. Ошибки пишутся в ~/hearyou_error.txt.
 
 import array
+import asyncio
 import base64
 import collections
+import fractions
 import hashlib
 from hashlib import md5
 import hmac
@@ -61,7 +63,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.0.0"
+VERSION = "2.2.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -1607,6 +1609,7 @@ class NodeMixin:
             node.on_json("msg", self._cb_msg)
             node.on_json("call", self._cb_call)
             node.on_json("voice", self._cb_voice)
+            node.on_json("webrtc", self._cb_webrtc)
             node.start()
             self.my_port = node.listen_port
             self.ready = True
@@ -1922,7 +1925,7 @@ class RelayMixin:
             return
         kind = str((payload or {}).get("kind") or "msg")
         # звонки и голос идут тем же E2E-каналом, что и сообщения
-        if kind in ("call", "voice"):
+        if kind in ("call", "voice", "webrtc"):
             self._remember_peer(f, "", "")
             self._mqtt_ensure_room(f)
             sess = self._ensure_session("mqtt:" + f, f)
@@ -1931,6 +1934,8 @@ class RelayMixin:
                 sess.last_mode = "relay"
             if kind == "call":
                 self._cb_call("mqtt:" + f, payload)
+            elif kind == "webrtc":
+                self._cb_webrtc("mqtt:" + f, payload)
             else:
                 self._cb_voice("mqtt:" + f, payload)
             return
@@ -1960,7 +1965,7 @@ class RelayMixin:
         """Отправка JSON пиру: напрямую (librats) или через ретранслятор (E2E).
 
         Для ретранслятора channel превращается в поле kind внутри зашифрованного
-        пакета — получатель маршрутизирует его в msg/call/voice.
+        пакета — получатель маршрутизирует его в msg/call/voice/webrtc.
         """
         if key.startswith("mqtt:"):
             if self.mqtt is None:
@@ -2208,12 +2213,214 @@ class MessagingMixin:
         self.post(self.app.on_chat_removed, key)
 
 # ----------------------------------------------------------------------
+# СЕТЬ: WebRTC-транспорт звука (aiortc: Opus + DTLS-SRTP)
+# ----------------------------------------------------------------------
+# -*- coding: utf-8 -*-
+# HEARYOU — WebRTC (aiortc) поверх существующего сигналинга librats/MQTT.
+# Канал "webrtc": {a: "offer"/"answer"/"candidate", id: cid, sdp/candidate}.
+# aiortc делает non-trickle ICE: все кандидаты уже внутри SDP после
+# setLocalDescription, поэтому candidate-сообщения — резерв.
+# Стратегия: WebRTC включается только если ОБЕ стороны сообщили "wrtc": 1
+# (в invite/accept). Пока connectionState != "connected", call["wrtc_on"]
+# остаётся False и классический PCM-транспорт работает параллельно —
+# обрыва звука и двойного воспроизведения нет. Если aiortc не установлен
+# (Android/Pydroid) — звонок полностью идёт по PCM-транспорту.
+
+
+_WRTC_LOOP = None
+_WRTC_LOCK = threading.Lock()
+
+
+def _wrtc_available():
+    """aiortc доступен? Ленивый импорт, результат кэшируется."""
+    global _WRTC_LOOP
+    with _WRTC_LOCK:
+        try:
+            import aiortc  # noqa: F401
+            import av      # noqa: F401
+            return True
+        except Exception:
+            return False
+
+
+def _wrtc_get_loop():
+    """Свой event-loop для aiortc (один на процесс, daemon-поток)."""
+    global _WRTC_LOOP
+    with _WRTC_LOCK:
+        if _WRTC_LOOP is None or _WRTC_LOOP.is_closed():
+            _WRTC_LOOP = asyncio.new_event_loop()
+            threading.Thread(target=_WRTC_LOOP.run_forever,
+                             daemon=True).start()
+        return _WRTC_LOOP
+
+
+class _WebRTCSession:
+    """Один RTCPeerConnection на звонок.
+
+    Микрофон -> MicTrack (aiortc кодирует в Opus, шифрует DTLS-SRTP),
+    удалённый трек -> существующий _VoiceOut (audio.play) без изменений.
+    """
+
+    def __init__(self, be, call, initiator):
+        from aiortc import (RTCConfiguration, RTCIceServer,
+                            RTCPeerConnection, MediaStreamTrack)
+        import av
+        self.be = be
+        self.call = call
+        self.initiator = initiator
+        self.loop = _wrtc_get_loop()
+        self.answered = False
+        self.closed = False
+        self.pc = RTCPeerConnection(RTCConfiguration(
+            iceServers=[RTCIceServer(urls=["stun:stun.l.google.com:19302"])]))
+        self.q = asyncio.Queue(maxsize=40)
+
+        class MicTrack(MediaStreamTrack):
+            kind = "audio"
+
+            def __init__(self, q):
+                super().__init__()
+                self.q = q
+                self._pts = 0
+
+            async def recv(self):
+                data = await self.q.get()
+                samples = len(data) // 2
+                frame = av.AudioFrame(format="s16", layout="mono",
+                                      samples=samples)
+                frame.sample_rate = RATE
+                frame.pts = self._pts
+                frame.time_base = fractions.Fraction(1, RATE)
+                self._pts += samples
+                frame.planes[0].update(data)
+                return frame
+
+        self.track = MicTrack(self.q)
+        self.pc.addTrack(self.track)
+
+        @self.pc.on("connectionstatechange")
+        async def _on_state():
+            st = self.pc.connectionState
+            call = self.call
+            call.setdefault("diag", {})["wrtc"] = st
+            if st == "connected":
+                call["wrtc_on"] = True
+                self.be.post(self.be.app.on_call_status,
+                             "WebRTC: соединено (Opus + шифрование)", "good")
+            elif st in ("failed", "closed"):
+                call["wrtc_on"] = False
+
+        @self.pc.on("track")
+        async def _on_track(track):
+            await self._player(track)
+
+    async def _player(self, track):
+        import av
+        rs = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+        while True:
+            try:
+                frame = await track.recv()
+            except Exception:
+                break
+            call = self.call
+            if call is None or call.get("stop"):
+                break
+            for out in rs.resample(frame):
+                pcm = bytes(out.planes[0])
+                if not pcm:
+                    continue
+                call["last_rx"] = time.time()
+                audio = call.get("audio")
+                if audio is not None:
+                    try:
+                        audio.play(pcm)
+                    except Exception:
+                        pass
+
+    def active(self):
+        try:
+            return self.pc.connectionState == "connected"
+        except Exception:
+            return False
+
+    def feed(self, pcm):
+        if self.closed or self.q.qsize() >= 40:
+            return
+        try:
+            self.loop.call_soon_threadsafe(self.q.put_nowait, pcm)
+        except Exception:
+            pass
+
+    def _send(self, payload):
+        self.be._signal_wrtc(self.call, payload)
+
+    def connect(self):
+        async def _go():
+            offer = await self.pc.createOffer()
+            await self.pc.setLocalDescription(offer)
+            self._send({"a": "offer", "id": self.call.get("id"),
+                        "sdp": self.pc.localDescription.sdp})
+        asyncio.run_coroutine_threadsafe(_go(), self.loop)
+
+    def accept_offer(self, sdp):
+        async def _go():
+            from aiortc import RTCSessionDescription
+            await self.pc.setRemoteDescription(
+                RTCSessionDescription(sdp=sdp, type="offer"))
+            answer = await self.pc.createAnswer()
+            await self.pc.setLocalDescription(answer)
+            self._send({"a": "answer", "id": self.call.get("id"),
+                        "sdp": self.pc.localDescription.sdp})
+        asyncio.run_coroutine_threadsafe(_go(), self.loop)
+
+    def accept_answer(self, sdp):
+        if self.answered:
+            return
+        self.answered = True
+
+        async def _go():
+            from aiortc import RTCSessionDescription
+            await self.pc.setRemoteDescription(
+                RTCSessionDescription(sdp=sdp, type="answer"))
+        asyncio.run_coroutine_threadsafe(_go(), self.loop)
+
+    def add_candidate(self, c):
+        async def _go():
+            try:
+                from aiortc.sdp import candidate_from_sdp
+                cand = candidate_from_sdp(c)
+                cand.sdpMid = "0"
+                cand.sdpMLineIndex = 0
+                await self.pc.addIceCandidate(cand)
+            except Exception:
+                pass
+        asyncio.run_coroutine_threadsafe(_go(), self.loop)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.call["wrtc_on"] = False
+
+        async def _go():
+            try:
+                await self.pc.close()
+            except Exception:
+                pass
+        try:
+            asyncio.run_coroutine_threadsafe(_go(), self.loop)
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------
 # СЕТЬ: звонки (сигналинг + звук)
 # ----------------------------------------------------------------------
 # -*- coding: utf-8 -*-
 # HEARYOU — голосовые звонки (сигналинг + звук) поверх прямого P2P и ретранслятора.
 # Сигналинг: JSON-канал "call" {a: invite/accept/reject/end, id: cid}.
-# Звук: JSON-канал "voice" {b: base64(µ-law)} или {ka: 1} (контроль живости).
+# Звук: JSON-канал "voice" {b: base64(PCM/zlib)} или {ka: 1} (контроль живости).
+# WebRTC: JSON-канал "webrtc" {a: offer/answer/candidate, id, sdp} — сигналинг aiortc.
 # Надёжность:
 #   * end/reject/accept дублируются через 1 с (потеря пакета больше не вешает карточку);
 #   * сторожевой поток: гудок дольше RING_TIMEOUT — «Нет ответа», в активном звонке
@@ -2251,12 +2458,15 @@ class CallMixin:
                       "Собеседник не в сети", "bad")
             return
         cid = os.urandom(6).hex()
+        wrtc_cap = _wrtc_available()
         self.call = {"key": key, "id": cid, "state": "out", "audio": None,
                      "mute": False, "started": 0.0, "stop": False,
                      "created": time.time(), "last_rx": time.time(),
+                     "wrtc_cap": wrtc_cap, "wrtc_on": False,
                      "diag": {}}
         try:
-            self._signal(key, {"a": "invite", "id": cid, "rate": RATE})
+            self._signal(key, {"a": "invite", "id": cid, "rate": RATE,
+                               "wrtc": 1 if wrtc_cap else 0})
         except Exception as e:
             self.call = None
             self.post(self.app.on_call_status,
@@ -2283,7 +2493,8 @@ class CallMixin:
         if call is None or call["state"] != "in":
             return
         try:
-            self._signal(call["key"], {"a": "accept", "id": call["id"]})
+            self._signal(call["key"], {"a": "accept", "id": call["id"],
+                                       "wrtc": 1 if _wrtc_available() else 0})
         except Exception:
             key = call["key"]
             self._cleanup_call()
@@ -2554,7 +2765,14 @@ class CallMixin:
                         break
                     chunks.append(extra)
                 n_chunks = len(chunks)
-                if not call.get("mute"):
+                w = call.get("wrtc")
+                if not call.get("mute") and w is not None and w.active():
+                    # WebRTC-транспорт: кадры уходят в Opus-энкодер aiortc
+                    w.feed(b"".join(chunks))
+                    d["wrtc_sent"] = d.get("wrtc_sent", 0) + 1
+                    if n_chunks > d.get("batch_max", 0):
+                        d["batch_max"] = n_chunks
+                elif not call.get("mute"):
                     joined = b"".join(chunks)
                     # --- HY-DTX: говорим или тишина? ---
                     rms = _rms_int16(joined)
@@ -2645,6 +2863,7 @@ class CallMixin:
             self.call = {"key": pid, "id": cid, "state": "in", "audio": None,
                          "mute": False, "started": 0.0, "stop": False,
                          "created": time.time(), "last_rx": time.time(),
+                         "wrtc_cap": _wrtc_available(), "wrtc_on": False,
                          "diag": {}}
             self._start_watch(cid)
             self.post(self.app.on_call_incoming, pid, cid)
@@ -2654,6 +2873,8 @@ class CallMixin:
                 call["started"] = time.time()
                 call["last_rx"] = time.time()
                 self._start_audio()
+                if call.get("wrtc_cap") and (value or {}).get("wrtc"):
+                    self._wrtc_start(call, True)
                 self.post(self.app.on_call_active, call["key"], cid)
         elif act == "reject":
             if call and call.get("id") == cid:
@@ -2694,6 +2915,10 @@ class CallMixin:
         # любой пакет от пира (в т.ч. keepalive и пульс тишины HY-DTX) —
         # признак живого звонка
         call["last_rx"] = time.time()
+        if call.get("wrtc_on") and (value or {}).get("b"):
+            # WebRTC уже несёт голос — старые PCM-дубли подавляем,
+            # keepalive/DTX-пульсы продолжают обновлять last_rx
+            return
         if call["state"] != "active":
             return
         audio = call.get("audio")
@@ -2720,6 +2945,69 @@ class CallMixin:
         except Exception:
             pass
 
+
+    # ---------------------------------------------------------------- WebRTC
+    def _signal_wrtc(self, call, payload):
+        """Сигналинг WebRTC по каналу "webrtc" с автоповтором (как _signal)."""
+        def attempt(n):
+            c = self.call
+            if c is None or c.get("id") != call.get("id"):
+                return
+            try:
+                self.send_peer(c["key"], "webrtc", payload, qos=1)
+            except Exception:
+                if n + 1 < 3:
+                    t = threading.Timer(1.0, attempt, (n + 1,))
+                    t.daemon = True
+                    t.start()
+        attempt(0)
+
+    def _wrtc_start(self, call, initiator):
+        """Создать RTCPeerConnection; при неудаче звонок продолжается по PCM."""
+        if call.get("wrtc") is not None or not _wrtc_available():
+            return
+        try:
+            w = _WebRTCSession(self, call, initiator)
+            call["wrtc"] = w
+            call.setdefault("diag", {})["wrtc"] = "starting"
+            if initiator:
+                w.connect()
+        except Exception as e:
+            call["wrtc"] = None
+            call.setdefault("diag", {})["wrtc_err"] = repr(e)[:80]
+
+    def _cb_webrtc(self, pid, value):
+        call = self.call
+        if call is None:
+            return
+        c_key = str(call.get("key", ""))
+        if c_key != pid:
+            # мягкая проверка ключа (P2P <-> MQTT-релей), как в _cb_voice
+            if c_key.startswith("mqtt:"):
+                if c_key[5:] != self._nick_from_peers(pid):
+                    return
+            elif str(pid).startswith("mqtt:"):
+                if str(pid)[5:] != self._nick_from_peers(c_key):
+                    return
+            else:
+                return
+        value = value or {}
+        call["last_rx"] = time.time()
+        a = str(value.get("a") or "")
+        if a == "offer":
+            if call.get("wrtc") is None:
+                self._wrtc_start(call, False)
+            w = call.get("wrtc")
+            if w is not None:
+                w.accept_offer(str(value.get("sdp") or ""))
+        elif a == "answer":
+            w = call.get("wrtc")
+            if w is not None:
+                w.accept_answer(str(value.get("sdp") or ""))
+        elif a == "candidate":
+            w = call.get("wrtc")
+            if w is not None:
+                w.add_candidate(str(value.get("candidate") or ""))
 
     # ---------------------------------------------------------------- очистка
     def _write_diag(self, call):
@@ -2757,6 +3045,12 @@ class CallMixin:
         self.call = None
         if call is not None:
             call["stop"] = True
+            w = call.get("wrtc")
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
             self._write_diag(call)
             audio = call.get("audio")
             if audio is not None:
