@@ -66,7 +66,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.4.2"
+VERSION = "2.4.3"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -3094,7 +3094,7 @@ class CallMixin:
             return
         cap = None
         try:
-            for idx in (0, 1):
+            for idx in (0, 1, -1):
                 for be_name, be in (
                         ("DSHOW", getattr(cv2, "CAP_DSHOW", 700)),
                         ("MSMF", getattr(cv2, "CAP_MSMF", 1400)),
@@ -3120,6 +3120,20 @@ class CallMixin:
                 print("[CAM] 1) Параметры Windows > Конфиденциальность > Камера > доступ для классических приложений")
                 print("[CAM] 2) закрой приложения с камерой (Zoom/Discord/браузер)")
                 print("[CAM] 3) пришли мне все строки [CAM] из консоли")
+                try:
+                    backs = cv2.videoio_registry.getCameraBackends()
+                    print("[CAM] бэкенды камеры в сборке OpenCV: %s"
+                          % [str(b) for b in backs])
+                except Exception as _e:
+                    print("[CAM] registry недоступен: %r" % _e)
+                try:
+                    info = cv2.getBuildInformation()
+                    for ln in info.splitlines():
+                        s = ln.strip()
+                        if s.startswith("Video I/O:") or "FFMPEG" in s:
+                            print("[CAM] сборка:", s)
+                except Exception:
+                    pass
                 self.post(self.app.on_call_status,
                           "Камера не открылась (занята или нет доступа)",
                           "bad")
