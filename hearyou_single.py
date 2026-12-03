@@ -24,6 +24,7 @@ import hashlib
 from hashlib import md5
 import hmac
 import importlib
+import io
 import json
 import os
 import select
@@ -49,6 +50,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.gridlayout import GridLayout
+from kivy.uix.image import Image
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
@@ -64,7 +66,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -535,6 +537,14 @@ VAD_RMS = 50             # порог RMS: ниже — тишина, голос
                          # из-за чего вместо голоса уходил пульс тишины {"v": 0}
 VAD_HOLD = 0.3           # сколько секунд держать «речь» после всплеска
 DTX_PERIOD = 0.4         # пульс тишины в паузе (с) — кормит сторож связи
+
+# v2.4.0 «ВЕБКА В ЗВОНКЕ»: JPEG-кадры поверх канала «video» (тот же E2E-транспорт, что и голос)
+VID_W = 320              # ширина кадра
+VID_H = 240              # высота кадра
+VID_Q = 55               # качество JPEG: прямой P2P
+VID_Q_MQTT = 40          # качество JPEG: через MQTT-релей (экономия трафика)
+VID_FPS_P2P = 12         # кадров/с: прямой P2P
+VID_FPS_MQTT = 5         # кадров/с: через релей
 
 
 class AudioError(Exception):
@@ -1636,6 +1646,7 @@ class NodeMixin:
             node.on_json("msg", self._cb_msg)
             node.on_json("call", self._cb_call)
             node.on_json("voice", self._cb_voice)
+            node.on_json("video", self._cb_video)
             node.on_json("webrtc", self._cb_webrtc)
             node.start()
             self.my_port = node.listen_port
@@ -1952,7 +1963,7 @@ class RelayMixin:
             return
         kind = str((payload or {}).get("kind") or "msg")
         # звонки и голос идут тем же E2E-каналом, что и сообщения
-        if kind in ("call", "voice", "webrtc"):
+        if kind in ("call", "voice", "webrtc", "video"):
             self._remember_peer(f, "", "")
             self._mqtt_ensure_room(f)
             sess = self._ensure_session("mqtt:" + f, f)
@@ -1963,6 +1974,8 @@ class RelayMixin:
                 self._cb_call("mqtt:" + f, payload)
             elif kind == "webrtc":
                 self._cb_webrtc("mqtt:" + f, payload)
+            elif kind == "video":
+                self._cb_video("mqtt:" + f, payload)
             else:
                 self._cb_voice("mqtt:" + f, payload)
             return
@@ -2963,26 +2976,24 @@ class CallMixin:
             self.post(self.app.on_call_status,
                       "Сеть ок: обратно 16 кГц", "ok")
 
-    def _cb_voice(self, pid, value):
+    def _call_pid_match(self, pid):
+        """Совпадает ли отправитель пакета с текущим звонком (P2P id или mqtt:ник)."""
         call = self.call
         if call is None:
-            return
+            return False
         c_key = str(call.get("key", ""))
-        if c_key != pid:
-            # транспорт может переключиться (P2P <-> MQTT-релей) посреди звонка:
-            # сравниваем через ник, а не через ключ
-            if c_key.startswith("mqtt:"):
-                expected_nick = c_key[5:]
-                actual_nick = self._nick_from_peers(pid)
-                if expected_nick != actual_nick:
-                    return
-            elif str(pid).startswith("mqtt:"):
-                actual_nick = str(pid)[5:]
-                expected_nick = self._nick_from_peers(c_key)
-                if expected_nick != actual_nick:
-                    return
-            else:
-                return
+        if c_key == pid:
+            return True
+        if c_key.startswith("mqtt:"):
+            return c_key[5:] == self._nick_from_peers(pid)
+        if str(pid).startswith("mqtt:"):
+            return str(pid)[5:] == self._nick_from_peers(c_key)
+        return False
+
+    def _cb_voice(self, pid, value):
+        call = self.call
+        if call is None or not self._call_pid_match(pid):
+            return
         # любой пакет от пира (в т.ч. keepalive и пульс тишины HY-DTX) —
         # признак живого звонка
         call["last_rx"] = time.time()
@@ -3019,6 +3030,252 @@ class CallMixin:
                     audio.play(bl)   # bl — уже сырой PCM int16 (HD Voice)
         except Exception:
             pass
+
+    # ------------------------------------------------------------- v2.4.0 видео
+    def toggle_camera(self):
+        """Вкл/выкл вебку в активном звонке. True — камера запущена."""
+        call = self.call
+        if call is None or call.get("state") != "active":
+            return False
+        th = call.get("cam_thread")
+        if th is not None and th.is_alive():
+            self._stop_camera()
+            return False
+        call["cam_stop"] = False
+        th = threading.Thread(target=self._cam_loop, args=(call,), daemon=True)
+        call["cam_thread"] = th
+        th.start()
+        return True
+
+    def _stop_camera(self):
+        call = self.call
+        if call is not None:
+            call["cam_stop"] = True
+        self.post(self.app.on_video_state, False)
+
+    def _cam_loop(self, call):
+        try:
+            from kivy.utils import platform as _plat
+        except Exception:
+            _plat = ""
+        try:
+            if _plat == "android":
+                self._cam_loop_android(call)
+            else:
+                self._cam_loop_cv2(call)
+        finally:
+            call["cam_on"] = False
+            self.post(self.app.on_video_state, False)
+
+    def _send_video(self, call, seq, jpeg, mqtt):
+        if not mqtt:
+            node = self.node
+            if node is not None:
+                try:
+                    if not node.peer_writable(call["key"]):
+                        return
+                except Exception:
+                    pass
+        try:
+            self.send_peer(call["key"], "video",
+                           {"s": seq,
+                            "b": base64.b64encode(jpeg).decode("ascii")},
+                           qos=0)
+        except Exception:
+            d = call.setdefault("diag", {})
+            d["vid_send_err"] = d.get("vid_send_err", 0) + 1
+
+    def _cam_loop_cv2(self, call):
+        try:
+            import cv2
+        except Exception:
+            self.post(self.app.on_call_status,
+                      "Нет OpenCV: pip install opencv-python", "bad")
+            return
+        cap = None
+        try:
+            cap = cv2.VideoCapture(0)
+            ok, _f = cap.read()
+            if not ok:
+                self.post(self.app.on_call_status,
+                          "Камера не открылась (занята?)", "bad")
+                return
+            mqtt = str(call.get("key", "")).startswith("mqtt:")
+            interval = 1.0 / (VID_FPS_MQTT if mqtt else VID_FPS_P2P)
+            q = VID_Q_MQTT if mqtt else VID_Q
+            seq = 0
+            t0 = 0.0
+            while (call is self.call and not call.get("stop")
+                   and not call.get("cam_stop")):
+                if time.time() - t0 < interval:
+                    time.sleep(0.01)
+                    continue
+                t0 = time.time()
+                ok, frame = cap.read()
+                if not ok:
+                    time.sleep(0.05)
+                    continue
+                try:
+                    frame = cv2.resize(frame, (VID_W, VID_H))
+                    ok2, enc = cv2.imencode(
+                        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+                    if ok2:
+                        seq += 1
+                        self._send_video(call, seq, enc.tobytes(), mqtt)
+                except Exception:
+                    time.sleep(0.05)
+        except Exception:
+            d = call.setdefault("diag", {})
+            d["cam_err"] = d.get("cam_err", 0) + 1
+        finally:
+            try:
+                if cap is not None:
+                    cap.release()
+            except Exception:
+                pass
+
+    def _cam_loop_android(self, call):
+        """Захват камеры Android (pyjnius, Camera1): NV21 -> JPEG -> канал video."""
+        cam = None
+        try:
+            from jnius import autoclass, PythonJavaClass, java_method
+
+            class _PrevCb(PythonJavaClass):
+                __javainterfaces__ = ["android/hardware/Camera$PreviewCallback"]
+                __javacontext__ = "app"
+
+                def __init__(self):
+                    super(_PrevCb, self).__init__()
+                    self.frames = collections.deque(maxlen=2)
+
+                @java_method("([BLandroid/hardware/Camera;)V")
+                def onPreviewFrame(self, data, camera):
+                    self.frames.append(data)
+
+            Camera = autoclass("android.hardware.Camera")
+            CameraInfo = autoclass("android.hardware.Camera$CameraInfo")
+            ImageFormat = autoclass("android.graphics.ImageFormat")
+            YuvImage = autoclass("android.graphics.YuvImage")
+            Rect = autoclass("android.graphics.Rect")
+            SurfaceTexture = autoclass("android.graphics.SurfaceTexture")
+            Baos = autoclass("java.io.ByteArrayOutputStream")
+            PILImage = None
+            try:
+                import PIL.Image as PILImage
+            except Exception:
+                pass
+            cam_id = 0
+            front = False
+            try:
+                n = Camera.getNumberOfCameras()
+                for i in range(n):
+                    info = CameraInfo()
+                    Camera.getCameraInfo(i, info)
+                    if info.facing == CameraInfo.CAMERA_FACING_FRONT:
+                        cam_id = i
+                        front = True
+                        break
+            except Exception:
+                pass
+            cam = Camera.open(cam_id)
+            pr = cam.getParameters()
+            best = None
+            try:
+                for s in pr.getSupportedPreviewSizes():
+                    w, h = s.width, s.height
+                    if best is None or abs(w * h - VID_W * VID_H) < \
+                            abs(best[0] * best[1] - VID_W * VID_H):
+                        best = (w, h)
+            except Exception:
+                pass
+            if best:
+                pr.setPreviewSize(best[0], best[1])
+            try:
+                pr.setPreviewFormat(ImageFormat.NV21)
+            except Exception:
+                pass
+            cam.setParameters(pr)
+            try:
+                cam.setPreviewTexture(SurfaceTexture(0))
+            except Exception:
+                pass
+            cb = _PrevCb()
+            cam.setPreviewCallbackWithBuffer(cb)
+            buf_sz = (best[0] * best[1] * 3 // 2) if best \
+                else (VID_W * VID_H * 3 // 2)
+            cam.addCallbackBuffer(bytearray(buf_sz))
+            cam.startPreview()
+            mqtt = str(call.get("key", "")).startswith("mqtt:")
+            interval = 1.0 / (VID_FPS_MQTT if mqtt else VID_FPS_P2P)
+            q = VID_Q_MQTT if mqtt else VID_Q
+            seq = 0
+            t0 = 0.0
+            while (call is self.call and not call.get("stop")
+                   and not call.get("cam_stop")):
+                if time.time() - t0 < interval or not cb.frames:
+                    time.sleep(0.01)
+                    continue
+                t0 = time.time()
+                data = cb.frames.popleft()
+                try:
+                    cam.addCallbackBuffer(data)
+                except Exception:
+                    pass
+                if not best:
+                    continue
+                w, h = best
+                try:
+                    yuv = YuvImage(data, ImageFormat.NV21, w, h, None)
+                    baos = Baos()
+                    yuv.compressToJpeg(Rect(0, 0, w, h), q, baos)
+                    jpeg = bytes(baos.toByteArray())
+                    if len(jpeg) < 100:
+                        continue
+                    if PILImage is not None:
+                        try:
+                            im = PILImage.open(io.BytesIO(jpeg))
+                            im = im.transpose(PILImage.ROTATE_270)
+                            if front:
+                                im = im.transpose(PILImage.FLIP_LEFT_RIGHT)
+                            ob = io.BytesIO()
+                            im.save(ob, "JPEG", quality=q)
+                            jpeg = ob.getvalue()
+                        except Exception:
+                            pass
+                    seq += 1
+                    self._send_video(call, seq, jpeg, mqtt)
+                except Exception:
+                    time.sleep(0.05)
+        except Exception:
+            self.post(self.app.on_call_status,
+                      "Камера Android не открылась (нет доступа?)", "bad")
+            d = call.setdefault("diag", {})
+            d["cam_err"] = d.get("cam_err", 0) + 1
+        finally:
+            try:
+                if cam is not None:
+                    cam.stopPreview()
+                    cam.release()
+            except Exception:
+                pass
+
+    def _cb_video(self, pid, value):
+        if not self._call_pid_match(pid):
+            return
+        call = self.call
+        if call is None or call.get("state") != "active":
+            return
+        b = str((value or {}).get("b") or "")
+        if not b:
+            return
+        try:
+            jpeg = base64.b64decode(b)
+        except Exception:
+            return
+        if not jpeg:
+            return
+        call["last_rx"] = time.time()
+        self.post(self.app.on_video_frame, jpeg)
 
 
     # ---------------------------------------------------------------- WebRTC
@@ -3120,6 +3377,7 @@ class CallMixin:
         self.call = None
         if call is not None:
             call["stop"] = True
+            self._stop_camera()
             w = call.get("wrtc")
             if w is not None:
                 try:
@@ -4116,7 +4374,14 @@ class CallUiMixin:
 
         av = avatar_label(nick, dp(120) if phone else dp(84))
         av.pos_hint = {"center_x": 0.5}
+        self._call_av = av
+        self._call_av_size = dp(120) if phone else dp(84)
+        self._vid_img = Image(allow_stretch=True, keep_ratio=False,
+                              size_hint=(1, None), height=dp(1),
+                              opacity=0)
+        self._vid_shown = False
         card.add_widget(Widget(size_hint_y=None, height=dp(6)))
+        card.add_widget(self._vid_img)
         card.add_widget(av)
         card.add_widget(Widget(size_hint_y=None, height=dp(6)))
 
@@ -4159,11 +4424,12 @@ class CallUiMixin:
         self._call_lvl_holder = lvl
 
         self.call_btn_box = BoxLayout(
-            size_hint=(1, None), height=dp(130) if phone else dp(46),
+            size_hint=(1, None), height=dp(165) if phone else dp(46),
             spacing=dp(10),
             orientation="vertical" if phone else "horizontal")
         card.add_widget(self.call_btn_box)
         self._spk_on = False
+        self._cam_ui_on = False
 
         self.chat_root.add_widget(card)
         widgets.append(card)
@@ -4213,6 +4479,12 @@ class CallUiMixin:
             except Exception:
                 pass
             self._call_close_ev = None
+        self._vid_shown = False
+        self._cam_ui_on = False
+        if getattr(self, "_vid_img", None) is not None:
+            self._vid_img.opacity = 0
+            self._vid_img.texture = None
+            self._vid_img.height = dp(1)
         self._keep_screen_on(False)
 
     def _set_call_buttons(self, state):
@@ -4238,6 +4510,16 @@ class CallUiMixin:
                                            size_hint=(1, 1), font_size=fnt)
             self._mute_btn.bind(on_release=lambda i: self._toggle_mute())
             android = self._activity() is not None
+            cam_on = getattr(self, "_cam_ui_on", False)
+
+            def add_cam():
+                b = styled_button(
+                    "Видео: вкл" if cam_on else "Видео: выкл",
+                    GREEN if cam_on else GRAY,
+                    size_hint=(1, 1), font_size=fnt)
+                b.bind(on_release=lambda i: self._toggle_video_btn())
+                box.add_widget(b)
+
             if phone and android:
                 row = BoxLayout(size_hint_y=None, height=dp(52),
                                 spacing=dp(10))
@@ -4247,6 +4529,7 @@ class CallUiMixin:
                 self._spk_btn.bind(on_release=lambda i: self._toggle_speaker())
                 row.add_widget(self._spk_btn)
                 box.add_widget(row)
+                add_cam()
                 add("Завершить", RED, lambda i: self.backend.hangup())
             else:
                 box.add_widget(self._mute_btn)
@@ -4256,6 +4539,7 @@ class CallUiMixin:
                     self._spk_btn.bind(
                         on_release=lambda i: self._toggle_speaker())
                     box.add_widget(self._spk_btn)
+                add_cam()
                 add("Завершить", RED, lambda i: self.backend.hangup())
 
     # ---------------------------------------------------------------- события
@@ -4352,6 +4636,53 @@ class CallUiMixin:
         if self._mute_btn is not None:
             self._mute_btn.text = "Микрофон: выкл" if mute else "Микрофон: вкл"
             self._mute_btn.fill = RED if mute else GRAY
+
+    def _toggle_video_btn(self):
+        on = self.backend.toggle_camera()
+        self._cam_ui_on = bool(on)
+        if self.call_open:
+            self._set_call_buttons("active")
+        return on
+
+    def on_video_state(self, on):
+        self._cam_ui_on = bool(on)
+        if not on and getattr(self, "_vid_shown", False):
+            self._vid_shown = False
+            img = getattr(self, "_vid_img", None)
+            if img is not None:
+                img.opacity = 0
+                img.texture = None
+                img.height = dp(1)
+            av = getattr(self, "_call_av", None)
+            d = getattr(self, "_call_av_size", None)
+            if av is not None and d:
+                av.opacity = 1
+                av.size_hint = (None, None)
+                av.size = (d, d)
+        if self.call_open:
+            self._set_call_buttons("active")
+
+    def on_video_frame(self, jpeg):
+        if not self.call_open or not jpeg:
+            return
+        img = getattr(self, "_vid_img", None)
+        if img is None:
+            return
+        try:
+            from kivy.core.image import Image as CoreImage
+            img.texture = CoreImage(io.BytesIO(jpeg), ext="jpg",
+                                    nocache=True).texture
+        except Exception:
+            return
+        if not self._vid_shown:
+            self._vid_shown = True
+            img.height = getattr(self, "_call_av_size", dp(120))
+            img.opacity = 1
+            av = getattr(self, "_call_av", None)
+            if av is not None:
+                av.opacity = 0
+                av.size_hint = (None, None)
+                av.size = (av.width, 0)
 
     def _lvl_sync(self, i, _v=None):
         # v2.0.0: геометрия HY-БАРа следует за раскладкой карточки
