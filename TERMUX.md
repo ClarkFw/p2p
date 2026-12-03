@@ -61,6 +61,13 @@ pkg install -y python-kivy
 
 Проверка: `python -c "import kivy; print(kivy.__version__)"`
 
+Примечания:
+* Пост-установочный скрипт python-kivy может вывести ошибку сборки
+  kivy 2.3.2 через pip — это безвредно: сам пакет kivy 2.3.1 уже установлен
+  (видно по SyntaxWarning из site-packages/kivy/... в конце вывода).
+* Больше НЕ запускайте `pip install kivy` — pip попытается собрать 2.3.2
+  из исходников и упадёт. Обновлять kivy не нужно.
+
 ## 4. Остальные Python-зависимости (aiortc собирается, 20–40 минут)
 
 ```bash
