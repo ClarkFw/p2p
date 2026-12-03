@@ -110,6 +110,18 @@ LD_PRELOAD=$PREFIX/lib/libpython3.14.so python hearyou_single.py
 
 ## 5. Запуск перед каждым сеансом
 
+Один раз: положите скрипт в домашнюю папку и установите Android-приложение
+Termux:X11 (APK, не путать с пакетом termux-x11-nightly):
+
+```bash
+pkg install -y wget
+wget https://raw.githubusercontent.com/ClarkFw/p2p/main/hearyou_single.py -O ~/hearyou_single.py
+```
+
+APK: termux-x11-universal-debug.apk из релиза nightly (https://github.com/termux/termux-x11/releases/tag/nightly) — установить как обычное приложение.
+
+Каждый сеанс:
+
 ```bash
 termux-wake-lock
 pulseaudio --start \
