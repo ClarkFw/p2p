@@ -68,11 +68,20 @@ pkg install -y python-kivy
 * Больше НЕ запускайте `pip install kivy` — pip попытается собрать 2.3.2
   из исходников и упадёт. Обновлять kivy не нужно.
 
-## 4. Остальные Python-зависимости (aiortc собирается, 20–40 минут)
+## 4. Остальные Python-зависимости (aiortc собирается, 20–60 минут)
+
+Обязательно выставьте ANDROID_API_LEVEL — иначе сборка cryptography (Rust/maturin)
+упадёт с «Failed to determine Android API level»:
 
 ```bash
+export ANDROID_API_LEVEL=24
 pip install sounddevice aiortc
 ```
+
+Чтобы переменная сохранялась между сессиями: `echo 'export ANDROID_API_LEVEL=24' >> ~/.bashrc`
+
+Во время сборки держите termux-wake-lock и не сворачивайте Termux надолго —
+Android может убить компиляцию при нехватке памяти.
 
 Сборка aiortc/av/cryptography идёт из исходников — это нормально и может
 занять 20–40 минут. Если что-то не собралось — проверьте, что установлены
