@@ -53,6 +53,7 @@ from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
+from kivy.uix.togglebutton import ToggleButton
 from kivy.uix.widget import Widget
 
 
@@ -63,7 +64,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -359,8 +360,17 @@ class MiniMqtt:
         return buf
 
     def _loop(self):
+        brokers = list(MQTT_BROKERS)
+        try:
+            custom = str((load_json(CONFIG_PATH, {}) or {})
+                         .get("mqtt_broker") or "").strip()
+            if custom and ":" in custom:
+                _h, _p = custom.rsplit(":", 1)
+                brokers.insert(0, (_h.strip(), int(_p)))
+        except Exception:
+            pass
         while not self.stopped:
-            for host, port in MQTT_BROKERS:
+            for host, port in brokers:
                 if self.stopped:
                     return
                 try:
@@ -541,6 +551,22 @@ def _fade(pcm, n):
         v = int(v * k)
         out[i] = -32768 if v < -32768 else (32767 if v > 32767 else v)
     return out.tobytes()
+
+
+def is_phone():
+    try:
+        return min(Window.width, Window.height) < dp(520)
+    except Exception:
+        return False
+
+
+def _ver_ge(v, base):
+    try:
+        a = tuple(int(x) for x in str(v).split(".")[:3])
+        b = tuple(int(x) for x in str(base).split("."))
+        return a >= b
+    except Exception:
+        return False
 
 
 def _up2(pcm):
@@ -1482,10 +1508,10 @@ class BubbleRow(BoxLayout):
     Хвостик пузыря зависит от стороны (моё/чужое).
     """
 
-    def __init__(self, text, mine, ts=0.0, **kw):
-        super(BubbleRow, self).__init__(orientation="vertical",
-                                        size_hint_y=None,
-                                        padding=[dp(10), dp(2)], **kw)
+    def __init__(self, text, mine, ts=0.0, grouped=False, **kw):
+        super(BubbleRow, self).__init__(
+            orientation="vertical", size_hint_y=None,
+            padding=[dp(10), 0 if grouped else dp(2)], **kw)
         self.mine = mine
         body = esc(clean_text(text or ""))
         when = ""
@@ -1539,7 +1565,8 @@ class BubbleRow(BoxLayout):
 
     # подгон ширины текста под texture_size
     def _fit(self, i, ts):
-        maxw = max(Window.width * 0.72 - dp(24), dp(60))
+        frac = 0.8 if Window.width > Window.height else 0.72
+        maxw = max(Window.width * frac - dp(24), dp(60))
         w = min(max(ts[0], dp(30)), maxw)
         i.size = (w, max(ts[1], dp(18)))
 
@@ -2466,6 +2493,7 @@ class CallMixin:
                      "diag": {}}
         try:
             self._signal(key, {"a": "invite", "id": cid, "rate": RATE,
+                               "ver": VERSION,
                                "wrtc": 1 if wrtc_cap else 0})
         except Exception as e:
             self.call = None
@@ -2494,6 +2522,7 @@ class CallMixin:
             return
         try:
             self._signal(call["key"], {"a": "accept", "id": call["id"],
+                                       "ver": VERSION,
                                        "wrtc": 1 if _wrtc_available() else 0})
         except Exception:
             key = call["key"]
@@ -2776,22 +2805,29 @@ class CallMixin:
                     joined = b"".join(chunks)
                     # --- HY-DTX: говорим или тишина? ---
                     rms = _rms_int16(joined)
+                    _floor = call.get("vad_floor", 0.0)
+                    _thr = max(VAD_RMS, min(_floor * 4.0, 300.0))
                     hold = now < call.get("vad_until", 0.0)
-                    if rms >= VAD_RMS or hold:
+                    if rms >= _thr or hold:
                         if not hold:
                             call["vad_until"] = now + VAD_HOLD
                         # --- HY-FEC: текущий такт + копия предыдущего ---
                         seq = call.setdefault("tx_seq", 0)
                         call["tx_seq"] = seq + 1
+                        _low = (bool(call.get("lowrate"))
+                                and _ver_ge(call.get("peer_ver"), "2.3"))
+                        _pcm = _down2(joined) if _low else joined
                         if call["key"].startswith("mqtt:"):
                             # HD Voice: сырой 16 кГц PCM (~43 КБ/с base64)
                             # душит публичный брокер — сжимаем zlib (level=1).
                             pkt = {"s": seq, "z": 1,
                                    "b": base64.b64encode(
-                                       zlib.compress(joined, 1)).decode("ascii")}
+                                       zlib.compress(_pcm, 1)).decode("ascii")}
                         else:
                             pkt = {"s": seq,
-                                   "b": base64.b64encode(joined).decode("ascii")}
+                                   "b": base64.b64encode(_pcm).decode("ascii")}
+                        if _low:
+                            pkt["r"] = 8000
                         # HY-FEC только для прямого P2P: в TCP (MQTT) пакеты не
                         # теряются и идут по порядку, а копия удваивает пакет
                         # и забивает публичный брокер.
@@ -2806,7 +2842,10 @@ class CallMixin:
                             d["batch_max"] = n_chunks
                         self._tx(call, "voice", pkt)
                     elif now >= call.get("dtx_next", 0.0):
-                        # пауза: пульс тишины вместо голосового пакета
+                        # пауза: пульс тишины вместо голосового пакета;
+                        # заодно обновляем оценку шума (адаптивный VAD)
+                        _nf = _floor * 0.85 + rms * 0.15 if _floor else float(rms)
+                        call["vad_floor"] = min(_nf, 150.0)
                         call["dtx_next"] = now + DTX_PERIOD
                         seq = call.setdefault("tx_seq", 0)
                         call["tx_seq"] = seq + 1
@@ -2865,10 +2904,12 @@ class CallMixin:
                          "created": time.time(), "last_rx": time.time(),
                          "wrtc_cap": _wrtc_available(), "wrtc_on": False,
                          "diag": {}}
+            self.call["peer_ver"] = str((value or {}).get("ver") or "")
             self._start_watch(cid)
             self.post(self.app.on_call_incoming, pid, cid)
         elif act == "accept":
             if call and call.get("id") == cid and call.get("state") == "out":
+                call["peer_ver"] = str((value or {}).get("ver") or "")
                 call["state"] = "active"
                 call["started"] = time.time()
                 call["last_rx"] = time.time()
@@ -2890,6 +2931,38 @@ class CallMixin:
                 self._cleanup_call()
                 self.post(self.app.on_call_ended, key, "Вызов завершён")
 
+    def _net_adapt(self, call, seq):
+        # v2.3.0: адаптивное качество — доля потерь по номерам пакетов;
+        # >12% потерь и пир v2.3+ -> 8 кГц, <3% -> обратно 16 кГц
+        gap = seq - call.get("adapt_seq", -1) - 1
+        call["adapt_seq"] = seq
+        now = time.time()
+        if gap > 0:
+            call["loss_n"] = call.get("loss_n", 0) + gap
+        call["rx_n"] = call.get("rx_n", 0) + 1
+        t0 = call.get("adapt_t")
+        if t0 is None:
+            call["adapt_t"] = now
+            return
+        if now - t0 < 5.0:
+            return
+        got = call.get("rx_n", 0)
+        lost = call.get("loss_n", 0)
+        ratio = lost / float(lost + got) if (lost + got) else 0.0
+        call["loss_n"] = 0
+        call["rx_n"] = 0
+        call["adapt_t"] = now
+        call.setdefault("diag", {})["loss_pct"] = round(ratio * 100.0, 1)
+        low = bool(call.get("lowrate"))
+        if not low and ratio > 0.12 and _ver_ge(call.get("peer_ver"), "2.3"):
+            call["lowrate"] = True
+            self.post(self.app.on_call_status,
+                      "Сеть слабая: 8 кГц для стабильности", "warn")
+        elif low and ratio < 0.03:
+            call["lowrate"] = False
+            self.post(self.app.on_call_status,
+                      "Сеть ок: обратно 16 кГц", "ok")
+
     def _cb_voice(self, pid, value):
         call = self.call
         if call is None:
@@ -2910,8 +2983,6 @@ class CallMixin:
                     return
             else:
                 return
-        print("голос с телефона:", sorted((value or {}).keys()),
-              "b" in (value or {}))
         # любой пакет от пира (в т.ч. keepalive и пульс тишины HY-DTX) —
         # признак живого звонка
         call["last_rx"] = time.time()
@@ -2927,8 +2998,10 @@ class CallMixin:
         # v2.0.0: порядок кадров, FEC-восстановление и дедупликацию QoS1
         # считает чистая функция voice_rx_plan (проверяется тестами)
         z_pcm = bool((value or {}).get("z"))   # HD Voice: MQTT-кадры сжаты zlib
+        rate8 = (value or {}).get("r") == 8000   # v2.3.0: адаптивное 8 кГц
         new_seq, blobs = voice_rx_plan(call.get("rx_seq", -1), value)
         call["rx_seq"] = new_seq
+        self._net_adapt(call, new_seq)
         if not blobs:
             return
         try:
@@ -2941,6 +3014,8 @@ class CallMixin:
                 if bl:
                     if z_pcm:
                         bl = zlib.decompress(bl)
+                    if rate8:
+                        bl = _up2(bl)
                     audio.play(bl)   # bl — уже сырой PCM int16 (HD Voice)
         except Exception:
             pass
@@ -3125,7 +3200,8 @@ class RegScreenMixin:
         root = AnchorLayout(anchor_x="center", anchor_y="center")
 
         card = BoxLayout(orientation="vertical", size_hint=(None, None),
-                         width=dp(352), padding=[dp(24), dp(24)],
+                         width=min(dp(352), Window.width - dp(32)),
+                         padding=[dp(24), dp(24)],
                          spacing=dp(12))
         card_bg(card, radius=(20,), color=(0.13, 0.16, 0.20, 1))
         card.bind(minimum_height=card.setter("height"))
@@ -3277,15 +3353,41 @@ class RegScreenMixin:
 
 
 
+class _RootFL(FloatLayout):
+    """v2.3.0: корневой layout со свайп-жестами drawer — от левого края
+    открыть, влево при открытом — закрыть."""
+
+    def __init__(self, app=None, **kw):
+        super(_RootFL, self).__init__(**kw)
+        self.app = app
+
+    def on_touch_move(self, touch):
+        app = self.app
+        if (app is not None
+                and not getattr(touch, "is_mouse_scrolling", True)
+                and not app.modal_open and not app.call_open):
+            if (not app.drawer_open and touch.dx > 0
+                    and touch.sx < 0.08
+                    and abs(touch.dy) < abs(touch.dx) * 1.5):
+                app.open_drawer()
+                return True
+            if (app.drawer_open and touch.dx < 0
+                    and abs(touch.dy) < abs(touch.dx) * 1.5):
+                app.close_drawer()
+                return True
+        return super(_RootFL, self).on_touch_move(touch)
+
+
 class ChatScreenMixin:
     def build_chat_screen(self):
-        root = FloatLayout()
+        root = _RootFL(self)
         self.chat_root = root
 
         main = BoxLayout(orientation="vertical")
 
         # ---- шапка (тёмная панель с тонкой нижней границей)
-        header = BoxLayout(size_hint=(1, None), height=dp(62),
+        header = BoxLayout(size_hint=(1, None),
+                           height=dp(56) if is_phone() else dp(62),
                            padding=[dp(8), dp(8)], spacing=dp(8))
         with header.canvas.before:
             Color(*SURFACE)
@@ -3322,8 +3424,9 @@ class ChatScreenMixin:
         tblock.add_widget(self.conn_label)
         header.add_widget(tblock)
 
-        call_btn = icon_button("Звонок", GREEN_BTN, width=dp(96),
-                               font=dp(14))
+        call_btn = icon_button("Звонок", GREEN_BTN,
+                               width=dp(78) if is_phone() else dp(96),
+                               font=dp(13) if is_phone() else dp(14))
         call_btn.bind(on_release=lambda i: self.start_call())
         header.add_widget(call_btn)
         main.add_widget(header)
@@ -3367,6 +3470,13 @@ class ChatScreenMixin:
         input_row.add_widget(send)
         main.add_widget(input_row)
 
+        # v2.3.0: адаптация к софт-клавиатуре и изменению размера окна
+        try:
+            Window.bind(keyboard_height=self._on_kb_height)
+        except Exception:
+            pass
+        Window.bind(size=self._on_win_resize)
+
         root.add_widget(main)
 
         # ---- модалка (состояние)
@@ -3383,6 +3493,23 @@ class ChatScreenMixin:
         # ---- выдвижная панель
         self._build_drawer(root)
         return root
+
+    def _on_kb_height(self, win, h):
+        # софт-клавиатура появилась: below_target уже поднимает окно,
+        # мы только возвращаем фокус ленты на последние сообщения
+        if h:
+            Clock.schedule_once(self._scroll_bottom, 0.15)
+
+    def _on_win_resize(self, *a):
+        Clock.schedule_once(self._rewrap_bubbles, 0.12)
+
+    def _rewrap_bubbles(self, dt):
+        grid = getattr(self, "log_grid", None)
+        if grid is None:
+            return
+        for ch in list(grid.children):
+            if hasattr(ch, "_rewrap"):
+                ch._rewrap()
 
 # ----------------------------------------------------------------------
 # UI: лента сообщений
@@ -3406,6 +3533,25 @@ class ChatViewMixin:
         box.add_widget(lb)
         return box
 
+    def _date_divider(self, ts):
+        txt = ""
+        try:
+            lt = time.localtime(ts)
+            now = time.localtime()
+            yd = time.localtime(time.mktime(now) - 86400.0)
+            if (lt.tm_year, lt.tm_yday) == (now.tm_year, now.tm_yday):
+                txt = "Сегодня"
+            elif (lt.tm_year, lt.tm_yday) == (yd.tm_year, yd.tm_yday):
+                txt = "Вчера"
+            else:
+                txt = time.strftime("%d.%m.%Y", lt)
+        except Exception:
+            txt = ""
+        lbl = hint_label(txt)
+        lbl.size_hint_y = None
+        lbl.height = dp(26)
+        return lbl
+
     def rebuild_messages(self):
         grid = self.log_grid
         grid.clear_widgets()
@@ -3419,9 +3565,24 @@ class ChatViewMixin:
             grid.add_widget(self._empty_state(
                 "Здесь пока тихо — напиши первым"))
             return
+        prev_day = None
+        prev_mine = None
         for row in sess.messages:
             text, mine, _system, ts = (row + [0.0])[:4]
-            grid.add_widget(BubbleRow(text, mine, ts))
+            day = None
+            if ts:
+                try:
+                    _lt = time.localtime(ts)
+                    day = (_lt.tm_year, _lt.tm_yday)
+                except Exception:
+                    day = None
+            if day is not None and day != prev_day:
+                grid.add_widget(self._date_divider(ts))
+                prev_day = day
+                prev_mine = None
+            grouped = (prev_mine == mine and not _system)
+            grid.add_widget(BubbleRow(text, mine, ts, grouped=grouped))
+            prev_mine = None if _system else mine
         Clock.schedule_once(self._scroll_bottom, 0.05)
 
     def add_bubble_now(self, key, text, mine, ts):
@@ -3432,7 +3593,16 @@ class ChatViewMixin:
         if len(grid.children) == 1 and getattr(grid.children[0],
                                                "is_stub", False):
             grid.clear_widgets()
-        grid.add_widget(BubbleRow(text, mine, ts))
+        grouped = False
+        sess = self.backend.sessions.get(self.active_key) \
+            if self.active_key else None
+        if sess is not None and len(sess.messages) >= 2:
+            prev = sess.messages[-2]
+            try:
+                grouped = (bool(prev[1]) == bool(mine) and not prev[2])
+            except Exception:
+                grouped = False
+        grid.add_widget(BubbleRow(text, mine, ts, grouped=grouped))
         Clock.schedule_once(self._scroll_bottom, 0.05)
 
     def _scroll_bottom(self, dt):
@@ -3929,14 +4099,22 @@ class CallUiMixin:
         sess = be.sessions.get(call.get("key"))
         nick = sess.nick if sess else ""
 
-        card = BoxLayout(orientation="vertical", size_hint=(None, None),
-                         width=dp(300), height=dp(340),
-                         padding=[dp(18), dp(20)], spacing=dp(10))
+        phone = is_phone()
+        if phone:
+            card = BoxLayout(
+                orientation="vertical", size_hint=(None, None),
+                width=min(dp(360), self.chat_root.width - dp(24)),
+                height=min(dp(470), self.chat_root.height - dp(24)),
+                padding=[dp(24), dp(28)], spacing=dp(12))
+        else:
+            card = BoxLayout(orientation="vertical", size_hint=(None, None),
+                             width=dp(300), height=dp(340),
+                             padding=[dp(18), dp(20)], spacing=dp(10))
         card_bg(card, radius=(20,))
         card.pos = ((self.chat_root.width - card.width) / 2.0,
                     (self.chat_root.height - card.height) / 2.0)
 
-        av = avatar_label(nick, dp(84))
+        av = avatar_label(nick, dp(120) if phone else dp(84))
         av.pos_hint = {"center_x": 0.5}
         card.add_widget(Widget(size_hint_y=None, height=dp(6)))
         card.add_widget(av)
@@ -3944,14 +4122,17 @@ class CallUiMixin:
 
         nick_lbl = Label(markup=True,
                          text="[b]" + esc(nick) + "[/b]",
-                         color=(0.91, 0.93, 0.95, 1), font_size=dp(18),
-                         size_hint_y=None, height=dp(26))
+                         color=(0.91, 0.93, 0.95, 1),
+                         font_size=dp(22) if phone else dp(18),
+                         size_hint_y=None,
+                         height=dp(32) if phone else dp(26))
         card.add_widget(nick_lbl)
 
         self.call_status = Label(markup=True, text=esc(status_text),
                                  color=(0.50, 0.57, 0.64, 1),
-                                 font_size=dp(14), size_hint_y=None,
-                                 height=dp(22))
+                                 font_size=dp(15) if phone else dp(14),
+                                 size_hint_y=None,
+                                 height=dp(26) if phone else dp(22))
         card.add_widget(self.call_status)
 
         self.call_timer = Label(markup=True, text="",
@@ -3977,9 +4158,12 @@ class CallUiMixin:
         card.add_widget(lvl)
         self._call_lvl_holder = lvl
 
-        self.call_btn_box = BoxLayout(size_hint=(1, None), height=dp(46),
-                                      spacing=dp(10))
+        self.call_btn_box = BoxLayout(
+            size_hint=(1, None), height=dp(130) if phone else dp(46),
+            spacing=dp(10),
+            orientation="vertical" if phone else "horizontal")
         card.add_widget(self.call_btn_box)
+        self._spk_on = False
 
         self.chat_root.add_widget(card)
         widgets.append(card)
@@ -4029,14 +4213,18 @@ class CallUiMixin:
             except Exception:
                 pass
             self._call_close_ev = None
+        self._keep_screen_on(False)
 
     def _set_call_buttons(self, state):
         box = self.call_btn_box
         box.clear_widgets()
         self._mute_btn = None
+        self._spk_btn = None
+        phone = is_phone()
+        fnt = dp(15) if phone else dp(13)
 
         def add(text, color, cb):
-            b = styled_button(text, color, size_hint=(1, 1), font_size=dp(13))
+            b = styled_button(text, color, size_hint=(1, 1), font_size=fnt)
             b.bind(on_release=cb)
             box.add_widget(b)
 
@@ -4047,24 +4235,48 @@ class CallUiMixin:
             add("Отменить", RED, lambda i: self.backend.hangup())
         elif state == "active":
             self._mute_btn = styled_button("Микрофон: вкл", GRAY,
-                                           size_hint=(1, 1), font_size=dp(13))
+                                           size_hint=(1, 1), font_size=fnt)
             self._mute_btn.bind(on_release=lambda i: self._toggle_mute())
-            box.add_widget(self._mute_btn)
-            add("Завершить", RED, lambda i: self.backend.hangup())
+            android = self._activity() is not None
+            if phone and android:
+                row = BoxLayout(size_hint_y=None, height=dp(52),
+                                spacing=dp(10))
+                row.add_widget(self._mute_btn)
+                self._spk_btn = styled_button("Динамик: выкл", GRAY,
+                                              size_hint=(1, 1), font_size=fnt)
+                self._spk_btn.bind(on_release=lambda i: self._toggle_speaker())
+                row.add_widget(self._spk_btn)
+                box.add_widget(row)
+                add("Завершить", RED, lambda i: self.backend.hangup())
+            else:
+                box.add_widget(self._mute_btn)
+                if android:
+                    self._spk_btn = styled_button(
+                        "Динамик: выкл", GRAY, size_hint=(1, 1), font_size=fnt)
+                    self._spk_btn.bind(
+                        on_release=lambda i: self._toggle_speaker())
+                    box.add_widget(self._spk_btn)
+                add("Завершить", RED, lambda i: self.backend.hangup())
 
     # ---------------------------------------------------------------- события
     def on_call_outgoing(self, key, cid):
+        self._keep_screen_on(True)
         self._open_call_card("Вызов…")
         self._set_call_buttons("out")
 
     def on_call_incoming(self, key, cid):
+        self._keep_screen_on(True)
         self._open_call_card("Входящий звонок")
         self._set_call_buttons("in")
 
     def on_call_active(self, key, cid):
         if not self.call_open:
             self._open_call_card("Соединено")
-        self.call_status.text = "[color=" + OK + "]Соединено[/color]"
+        _key = str((self.backend.call or {}).get("key", ""))
+        self.call_status.text = (
+            "[color=" + OK + "]Соединено (релей)[/color]"
+            if _key.startswith("mqtt:")
+            else "[color=" + OK + "]Соединено (P2P)[/color]")
         self._set_call_buttons("active")
         if self._call_timer_ev is None:
             self._call_timer_ev = Clock.schedule_interval(self._call_tick, 1.0)
@@ -4088,6 +4300,53 @@ class CallUiMixin:
             self.set_conn(text, kind)
 
     # ---------------------------------------------------------------- кнопки
+    def _activity(self):
+        try:
+            autoclass, _ja = _jni()
+        except Exception:
+            return None
+        for cls, attr in (("org.kivy.android.PythonActivity", "mActivity"),
+                          ("ru.iiec.pydroid3.PydroidActivity", "mActivity"),
+                          ("ru.iiec.pydroid3.MainActivity", "mActivity")):
+            try:
+                act = getattr(autoclass(cls), attr, None)
+            except Exception:
+                act = None
+            if act is not None:
+                return act
+        return None
+
+    def _keep_screen_on(self, on):
+        # v2.3.0: не гасить экран во время звонка (FLAG_KEEP_SCREEN_ON)
+        act = self._activity()
+        if act is None:
+            return
+        try:
+            win = act.getWindow()
+            if win is None:
+                return
+            if on:
+                win.addFlags(128)
+            else:
+                win.clearFlags(128)
+        except Exception:
+            pass
+
+    def _toggle_speaker(self):
+        self._spk_on = not bool(getattr(self, "_spk_on", False))
+        act = self._activity()
+        if act is not None:
+            try:
+                am = act.getSystemService("audio")
+                if am is not None:
+                    am.setSpeakerphoneOn(self._spk_on)
+            except Exception:
+                pass
+        if self._spk_btn is not None:
+            self._spk_btn.text = ("Динамик: вкл" if self._spk_on
+                                  else "Динамик: выкл")
+            self._spk_btn.fill = ACCENT_BTN if self._spk_on else GRAY
+
     def _toggle_mute(self):
         mute = self.backend.toggle_mute()
         if self._mute_btn is not None:
@@ -4114,6 +4373,10 @@ class CallUiMixin:
         s = int(time.time() - call["started"])
         if self.call_timer is not None:
             self.call_timer.text = "%02d:%02d" % (s // 60, s % 60)
+        if call.get("wrtc_on") and self.call_status is not None:
+            _t = "[color=" + OK + "]WebRTC P2P (Opus)[/color]"
+            if self.call_status.text != _t:
+                self.call_status.text = _t
         # v2.0.0 HY-БАР: сколько кадров (по 20 мс) ждёт в джиттер-буфере.
         # Зелёный >= 15 кадров (300 мс), жёлтый >= 8, красный — бак пуст.
         fr = getattr(self, "_call_lvl", None)
@@ -4238,13 +4501,42 @@ class ModalMixin:
             android = True
         except Exception:
             android = False
+        # v2.3.0: общие настройки (брокер, автологин) — на всех платформах
+        cfg = load_json(CONFIG_PATH, {})
+        self._audio_spin_in = None
+        self._audio_spin_out = None
+        self._broker_input = styled_input(hint_text="broker.emqx.io:1883",
+                                          size_hint_y=None, height=dp(44),
+                                          multiline=False)
+        self._broker_input.text = str(cfg.get("mqtt_broker") or "")
+        broker_cap = status_label()
+        broker_cap.text = "MQTT-брокер (хост:порт, пусто — авто)"
+        self._autolog_toggle = ToggleButton(
+            size_hint_y=None, height=dp(44), background_color=CARD,
+            color=TXT, font_size=dp(13))
+        self._autolog_toggle.state = "down" if cfg.get("auto_login", True) \
+            else "normal"
+        self._autolog_toggle.text = ("Автологин: вкл"
+                                     if self._autolog_toggle.state == "down"
+                                     else "Автологин: выкл")
+        self._autolog_toggle.bind(on_release=self._autolog_lbl)
+        common = [broker_cap, self._broker_input, self._autolog_toggle]
+
+        def _save_row():
+            r = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+            r.add_widget(self._modal_btn("Сохранить", ACCENT_BTN,
+                                         lambda i: self.save_audio_settings()))
+            r.add_widget(self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+                                         lambda i: self.close_modal()))
+            return r
         if android:
             # выбор устройств влияет только на _SDAudio (ПК); на телефоне
             # звонок идёт через системный аудио-движок pyjnius
             warn = status_label()
             warn.text = ("На Android звук работает через системный "
-                         "аудио-движок — этот экран применяется только на ПК.")
-            self._show_modal("Настройки", [cap, warn])
+                         "аудио-движок — выбор устройств применяется на ПК.")
+            self._show_modal("Настройки",
+                             [cap] + common + [warn, _save_row()])
             return
         try:
             import sounddevice
@@ -4252,7 +4544,7 @@ class ModalMixin:
             warn = status_label()
             warn.text = "sounddevice не установлен: pip install sounddevice"
             warn.color = (1.0, 0.42, 0.42, 1)
-            self._show_modal("Настройки", [cap, warn])
+            self._show_modal("Настройки", [cap] + common + [warn, _save_row()])
             return
         except Exception as e:
             # пакет есть в pip, но не загружается: sounddevice требует
@@ -4264,7 +4556,7 @@ class ModalMixin:
                            "установи Pydroid repository plugin, затем "
                            "sounddevice, и перезапусти приложение.")
             warn.color = (1.0, 0.42, 0.42, 1)
-            self._show_modal("Настройки", [cap, warn])
+            self._show_modal("Настройки", [cap] + common + [warn, _save_row()])
             return
         ins = self.get_audio_device_list("in")
         outs = self.get_audio_device_list("out")
@@ -4296,26 +4588,39 @@ class ModalMixin:
                                        lambda i: self.save_audio_settings()))
         row.add_widget(self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
                                        lambda i: self.close_modal()))
-        self._show_modal("Настройки", [cap, mic_cap, self._audio_spin_in,
-                                       spk_cap, self._audio_spin_out, row])
+        self._show_modal("Настройки", [cap] + common
+                         + [mic_cap, self._audio_spin_in,
+                            spk_cap, self._audio_spin_out, row])
+
+    def _autolog_lbl(self, btn):
+        btn.text = ("Автологин: вкл" if btn.state == "down"
+                    else "Автологин: выкл")
 
     def save_audio_settings(self):
-        def _pick(names, idxs, sp):
-            try:
-                return idxs[names.index(sp.text)]
-            except Exception:
-                return -1
         cfg = load_json(CONFIG_PATH, {})
-        cfg["audio_devices"] = {
-            "in": _pick(self._audio_names_in, self._audio_idx_in,
-                        self._audio_spin_in),
-            "out": _pick(self._audio_names_out, self._audio_idx_out,
-                         self._audio_spin_out),
-        }
+        old_broker = str(cfg.get("mqtt_broker") or "")
+        new_broker = self._broker_input.text.strip()
+        cfg["mqtt_broker"] = new_broker
+        cfg["auto_login"] = (self._autolog_toggle.state == "down")
+        if getattr(self, "_audio_spin_in", None) is not None \
+                and getattr(self, "_audio_spin_out", None) is not None:
+            def _pick(names, idxs, sp):
+                try:
+                    return idxs[names.index(sp.text)]
+                except Exception:
+                    return -1
+            cfg["audio_devices"] = {
+                "in": _pick(self._audio_names_in, self._audio_idx_in,
+                            self._audio_spin_in),
+                "out": _pick(self._audio_names_out, self._audio_idx_out,
+                             self._audio_spin_out),
+            }
+            _SDAudio.apply_settings(cfg)
         save_json(CONFIG_PATH, cfg)
-        _SDAudio.apply_settings(cfg)
         self.close_modal()
-        if self.backend.call is not None:
+        if new_broker != old_broker:
+            self.set_conn("Брокер применится после перезапуска", "warn")
+        elif self.backend.call is not None:
             self.set_conn("Новые аудиоустройства применятся к следующему звонку",
                           "warn")
 
@@ -4439,6 +4744,7 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
             Window.softinput_mode = "below_target"
         except Exception:
             pass
+        Window.bind(on_keyboard=self._on_back_key)
 
         self.my_id = ""
         self.my_port = 0
@@ -4465,13 +4771,16 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
         self._call_lvl_bg = None
         self._call_lvl_frac = 0.0
         self._call_lvl_w = 0.0
+        self._spk_on = False
+        self._spk_btn = None
 
         cfg = load_json(CONFIG_PATH, {})
         if not isinstance(cfg.get("audio_devices"), dict):
             cfg["audio_devices"] = {"in": -1, "out": -1}
         _SDAudio.apply_settings(cfg)
         nick = str(cfg.get("nick") or "")
-        self._auto_login = bool(NICK_RE.match(nick))
+        self._auto_login = (bool(NICK_RE.match(nick))
+                            and bool(cfg.get("auto_login", True)))
 
         self.backend = Backend(self)
         if self._auto_login:
@@ -4499,6 +4808,21 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
 
     def _drain(self, dt):
         self.backend.drain(dt)
+
+    def _on_back_key(self, win, keycode, *rest):
+        # v2.3.0: «Назад» на Android закрывает модалку/drawer, а не выходит
+        # из приложения; во время звонка не мешаем
+        if keycode not in (27, 1001):
+            return False
+        if self.call_open:
+            return False
+        if self.drawer_open:
+            self.close_drawer()
+            return True
+        if self.modal_open:
+            self.close_modal()
+            return True
+        return False
 
     def on_stop(self):
         try:
