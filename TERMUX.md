@@ -61,6 +61,13 @@ pkg install -y python-kivy
 
 Проверка: `python -c "import kivy; print(kivy.__version__)"`
 
+Если при запуске приложения будет `ModuleNotFoundError: No module named 'filetype'`
+(Kivy 2.3 импортирует его, TUR-пакет не притягивает):
+
+```bash
+pip install filetype
+```
+
 Примечания:
 * Пост-установочный скрипт python-kivy может вывести ошибку сборки
   kivy 2.3.2 через pip — это безвредно: сам пакет kivy 2.3.1 уже установлен
