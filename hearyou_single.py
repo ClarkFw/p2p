@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.5"
+VERSION = "2.6.6"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -3467,6 +3467,8 @@ class CallMixin:
             print("[VID] первый кадр от собеседника: %d байт" % len(jpeg))
             self.post(self.app.on_call_status,
                       "Собеседник включил видео", "ok")
+        elif d["vid_rx"] % 100 == 0:
+            print("[VID] принято кадров: %d" % d["vid_rx"])
         self.post(self.app.on_video_frame, jpeg)
 
 
@@ -4917,27 +4919,34 @@ class CallUiMixin:
                 return
         img.texture = tex
         if not self._vid_shown:
-            self._vid_shown = True
-            vbox = getattr(self, "_vid_box", None)
-            if vbox is None:
-                return
-            inner_w = max(vbox.width - dp(4), dp(10))
-            h = min(inner_w * 3.0 / 4.0, dp(230))
-            vbox.height = h + dp(4)
-            vbox.opacity = 1
-            av = getattr(self, "_call_av", None)
-            d = getattr(self, "_call_av_size", dp(120))
-            if av is not None:
-                av.opacity = 0
-                av.size_hint = (None, None)
-                av.size = (av.width, 0)
-            card = getattr(self, "_call_card", None)
-            if card is not None and h + dp(4) > d:
-                card.height = min(card.height + (h + dp(4) - d),
-                                  self.chat_root.height - dp(24))
-                card.pos = ((self.chat_root.width - card.width) / 2.0,
-                            (self.chat_root.height - card.height) / 2.0)
-            self._vid_geom(vbox)
+            try:
+                self._vid_shown = True
+                vbox = getattr(self, "_vid_box", None)
+                if vbox is None:
+                    print("[VID] нет _vid_box — карточка звонка старая?")
+                    return
+                inner_w = max(vbox.width - dp(4), dp(10))
+                h = min(inner_w * 3.0 / 4.0, dp(230))
+                vbox.height = h + dp(4)
+                vbox.opacity = 1
+                av = getattr(self, "_call_av", None)
+                d = getattr(self, "_call_av_size", dp(120))
+                if av is not None:
+                    av.opacity = 0
+                    av.size_hint = (None, None)
+                    av.size = (av.width, 0)
+                card = getattr(self, "_call_card", None)
+                if card is not None and h + dp(4) > d:
+                    card.height = min(card.height + (h + dp(4) - d),
+                                      self.chat_root.height - dp(24))
+                    card.pos = ((self.chat_root.width - card.width) / 2.0,
+                                (self.chat_root.height - card.height) / 2.0)
+                self._vid_geom(vbox)
+                print("[VID] окно видео: box=%dx%d op=%.1f tex=%s"
+                      % (vbox.width, vbox.height, vbox.opacity,
+                         (tex.width, tex.height)))
+            except Exception as e:
+                print("[VID] ошибка разворачивания видео-окна: %r" % (e,))
 
     def _vid_geom(self, i, _v=None):
         bg = getattr(self, "_vid_bg", None)
