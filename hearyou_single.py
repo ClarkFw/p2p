@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.2"
+VERSION = "2.6.3"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -3156,14 +3156,22 @@ class CallMixin:
             pass
 
     # ------------------------------------------------------------- v2.4.0 видео
+    def _vid_relay_allowed(self):
+        """v2.6.3: видео через MQTT-реле разрешено только явной настройкой."""
+        try:
+            return bool(load_json(CONFIG_PATH, {}).get("vid_relay"))
+        except Exception:
+            return False
+
     def toggle_camera(self):
         """Вкл/выкл вебку в активном звонке. True — камера запущена."""
         call = self.call
         if call is None or call.get("state") != "active":
             return False
-        if str(call.get("key", "")).startswith("mqtt:"):
+        if str(call.get("key", "")).startswith("mqtt:") \
+                and not self._vid_relay_allowed():
             self.post(self.app.on_call_status,
-                      "Видео только в прямом P2P — релей видео не тянет",
+                      "Видео через реле выключено — включи в настройках связи",
                       "warn")
             return False
         th = call.get("cam_thread")
@@ -3197,8 +3205,8 @@ class CallMixin:
             self.post(self.app.on_video_state, False)
 
     def _send_video(self, call, seq, jpeg, mqtt):
-        if mqtt:
-            return   # v2.6.0: публичные MQTT-брокеры душат видео — блок
+        if mqtt and not self._vid_relay_allowed():
+            return   # v2.6.3: реле-видео только при включённой настройке
         if not mqtt:
             node = self.node
             if node is not None:
@@ -5070,7 +5078,20 @@ class ModalMixin:
                                      if self._autolog_toggle.state == "down"
                                      else "Автологин: выкл")
         self._autolog_toggle.bind(on_release=self._autolog_lbl)
-        common = [broker_cap, self._broker_input, self._autolog_toggle]
+        self._vidrelay_toggle = ToggleButton(
+            size_hint_y=None, height=dp(44), background_color=CARD,
+            color=TXT, font_size=dp(13))
+        self._vidrelay_toggle.state = "down" if cfg.get("vid_relay", False) \
+            else "normal"
+        self._vidrelay_toggle.text = ("Видео через ретранслятор: вкл"
+                                      if self._vidrelay_toggle.state == "down"
+                                      else "Видео через ретранслятор: выкл")
+        self._vidrelay_toggle.bind(on_release=self._vidrelay_lbl)
+        vid_cap = status_label()
+        vid_cap.text = ("Видео через MQTT-реле может привести к бану брокера "
+                        "— на свой риск")
+        common = [broker_cap, self._broker_input, self._autolog_toggle,
+                  vid_cap, self._vidrelay_toggle]
 
         def _save_row():
             r = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
@@ -5146,12 +5167,18 @@ class ModalMixin:
         btn.text = ("Автологин: вкл" if btn.state == "down"
                     else "Автологин: выкл")
 
+    def _vidrelay_lbl(self, btn):
+        btn.text = ("Видео через ретранслятор: вкл" if btn.state == "down"
+                    else "Видео через ретранслятор: выкл")
+
     def save_audio_settings(self):
         cfg = load_json(CONFIG_PATH, {})
         old_broker = str(cfg.get("mqtt_broker") or "")
         new_broker = self._broker_input.text.strip()
         cfg["mqtt_broker"] = new_broker
         cfg["auto_login"] = (self._autolog_toggle.state == "down")
+        if getattr(self, "_vidrelay_toggle", None) is not None:
+            cfg["vid_relay"] = (self._vidrelay_toggle.state == "down")
         if getattr(self, "_audio_spin_in", None) is not None \
                 and getattr(self, "_audio_spin_out", None) is not None:
             def _pick(names, idxs, sp):
