@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.9.0"
+VERSION = "2.9.1"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4569,8 +4569,11 @@ class ChatViewMixin:
         sess = self.backend.sessions.get(self.active_key) \
             if self.active_key else None
         if sess is None:
+            # v2.9.1: текст по платформе (бургера больше нет)
             grid.add_widget(self._empty_state(
-                "Выбери чат в меню (≡) или создай новый\nкнопкой «+»"))
+                ("Выбери чат слева или создай новый\n"
+                 "кнопкой «+ Новый чат»") if not is_phone()
+                else "Выбери чат в списке или создай новый\nкнопкой «+»"))
             return
         if not sess.messages:
             grid.add_widget(self._empty_state(
@@ -5129,6 +5132,17 @@ class EventsMixin:
         self.drawer_nick.text = "[b]" + esc(self.backend.my_nick) + "[/b]"
         self.backend.restore_sessions()
         self.refresh_chat_list()
+        # v2.9.1: на ПК сразу открываем последний чат — центр не пустует;
+        # если чатов нет, показываем аккуратную заглушку вместо пустоты
+        if not is_phone() and self.backend.sessions:
+            try:
+                recent = max(self.backend.sessions.values(),
+                             key=lambda s: s.last_active)
+                self.switch_chat(recent.key)
+            except Exception:
+                self.rebuild_messages()
+        else:
+            self.rebuild_messages()
         self.update_title()
         self.update_send_btn()
         self.set_conn("Сеть готова", "ok")
