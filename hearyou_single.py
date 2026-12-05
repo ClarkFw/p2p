@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.7.1"
+VERSION = "2.8.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -97,12 +97,12 @@ VM_BARS = 28                   # столбиков в волне ГС (как �
 VM_BAR_ON = (1, 1, 1, 0.95)    # проигранная часть волны
 VM_BAR_OFF = (1, 1, 1, 0.32)   # непроигранная часть волны
 
-ACCENT = (0.20, 0.56, 0.93, 1.0)
-OK = "#4dd07a"
-BAD = "#ff6b6b"
-WARN = "#f0b429"
-MUTED = "#7f91a4"
-FG = "#e8edf2"
+ACCENT = (0.4863, 0.4196, 0.9412, 1.0)   # #7C6BF0 фиолетовый primary
+OK = "#4ade80"                           # GREEN #4ADE80 (success/online)
+BAD = "#f87171"                          # RED #F87171 (danger)
+WARN = "#fbbf24"                         # WARN #FBBF24 (нестабильно)
+MUTED = "#8a92a2"                        # TXT_MUTED #8A92A2
+FG = "#e7eaef"                           # TXT #E7EAEF
 
 
 # ---------------------------------------------------------------- утилиты
@@ -1586,23 +1586,29 @@ def get_audio():
 
 # ---------------------------------------------------------------- палитра
 
-BG = (0.09, 0.11, 0.14, 1)            # фон окна
-SURFACE = (0.115, 0.14, 0.175, 1)     # шапка, панель ввода, drawer
-CARD = (0.155, 0.185, 0.23, 1)        # карточки, поля
-FIELD = (0.155, 0.185, 0.23, 1)
-FIELD_FOCUS = (0.19, 0.225, 0.275, 1)
-ICON_BG = (0.19, 0.225, 0.275, 1)     # круглые кнопки-иконки
-ACCENT_BTN = (0.16, 0.44, 0.80, 1)    # синие кнопки
-GREEN_BTN = (0.14, 0.46, 0.30, 1)     # позвонить / ответить
-RED_BTN = (0.55, 0.20, 0.22, 1)
-GRAY_BTN = (0.24, 0.28, 0.34, 1)
-ROW = (0, 0, 0, 0.16)                 # строка списка на тёмном фоне
-ROW_ACTIVE = (0.14, 0.25, 0.38, 1)    # выбранный чат
-ONLINE_DOT = (0.30, 0.80, 0.49, 1)
-OFFLINE_DOT = (0.40, 0.45, 0.52, 1)
-TXT = (0.91, 0.93, 0.95, 1)
-TXT_MUTED = (0.50, 0.57, 0.64, 1)
-HINT_COL = (0.45, 0.52, 0.60, 1)
+# v2.8.0: редизайн — нейтральная тёмная база + фиолетовый primary
+BG = (0.0706, 0.0784, 0.0941, 1)      # #121418 фон окна
+SURFACE = (0.098, 0.1098, 0.1333, 1)  # #191C22 шапка, панель ввода, drawer
+CARD = (0.1216, 0.1373, 0.1686, 1)    # #1F232B карточки, строки списка чатов
+FIELD = (0.1451, 0.1647, 0.2039, 1)   # #252A34 поля ввода в покое
+FIELD_FOCUS = (0.1765, 0.2, 0.251, 1)  # #2D3340 поле в фокусе
+ICON_BG = (0.1529, 0.1725, 0.2118, 1)  # #272C36 круглые кнопки-иконки
+ACCENT_BTN = (0.4863, 0.4196, 0.9412, 1)   # #7C6BF0 primary (фиолетовый)
+ACCENT_HOVER = (0.5451, 0.4863, 0.9647, 1)  # #8B7CF6 нажатие на primary
+GREEN_BTN = (0.2902, 0.8706, 0.502, 1)     # #4ADE80 позвонить / ответить
+RED_BTN = (0.9725, 0.4431, 0.4431, 1)      # #F87171 завершить / удалить
+GRAY_BTN = (0.2275, 0.2549, 0.3137, 1)     # #3A4150 mute, второстепенные
+ROW = (1, 1, 1, 0.03)                 # #FFFFFF08 строка списка
+ROW_ACTIVE = (0.1373, 0.1608, 0.2902, 1)   # #23294A выбранный чат
+ONLINE_DOT = (0.2902, 0.8706, 0.502, 1)    # #4ADE80 точка «в сети»
+OFFLINE_DOT = (0.4196, 0.4471, 0.502, 1)   # #6B7280 точка «не в сети»
+TXT = (0.9059, 0.9176, 0.9373, 1)     # #E7EAEF основной текст
+TXT_MUTED = (0.5412, 0.5725, 0.6353, 1)    # #8A92A2 превью, подписи
+HINT_COL = (0.3529, 0.3843, 0.4471, 1)     # #5A6272 плейсхолдеры
+BUBBLE_MINE = (0.4275, 0.3608, 0.9608, 1)  # #6D5CF5 фон своего пузыря
+BUBBLE_THEIR = (0.149, 0.1686, 0.2118, 1)  # #262B36 фон чужого пузыря
+BUBBLE_TIME_MINE = (1, 1, 1, 0.70)         # время в своём
+BUBBLE_TIME_THEIR = (0.5412, 0.5725, 0.6353, 1)  # время в чужом
 
 
 # ---------------------------------------------------------------- поля/кнопки
@@ -1656,9 +1662,9 @@ def styled_input(**kw):
     kw.setdefault("background_active", "")
     kw.setdefault("background_disabled_normal", "")
     kw.setdefault("background_color", (0, 0, 0, 0))
-    kw.setdefault("foreground_color", (0.91, 0.93, 0.95, 1))
+    kw.setdefault("foreground_color", TXT)
     kw.setdefault("cursor_color", (ACCENT[0], ACCENT[1], ACCENT[2], 1))
-    kw.setdefault("hint_text_color", (0.45, 0.52, 0.60, 1))
+    kw.setdefault("hint_text_color", HINT_COL)
     kw.setdefault("padding", [dp(14), dp(12)])
     kw.setdefault("write_tab", False)
     ti = HintInput(**kw)
@@ -1705,8 +1711,10 @@ class RoundButton(Button):
     def _apply_fill(self, *a):
         c = self.fill
         if self.state == "down":
-            f = 0.72
-            self._bg_col.rgba = (c[0] * f, c[1] * f, c[2] * f, c[3])
+            # v2.8.0: нажатие светлеет (ACCENT_HOVER), а не темнеет
+            self._bg_col.rgba = (min(1.0, c[0] * 1.12 + 0.03),
+                                 min(1.0, c[1] * 1.12 + 0.03),
+                                 min(1.0, c[2] * 1.12 + 0.03), c[3])
         else:
             self._bg_col.rgba = (c[0], c[1], c[2], c[3])
 
@@ -1770,9 +1778,12 @@ def divider():
 
 # ---------------------------------------------------------------- аватары
 
-AV_COLORS = [(0.20, 0.56, 0.93, 1), (0.18, 0.65, 0.48, 1),
-             (0.72, 0.47, 0.16, 1), (0.62, 0.36, 0.86, 1),
-             (0.85, 0.38, 0.42, 1), (0.30, 0.60, 0.70, 1)]
+AV_COLORS = [(0.4863, 0.4196, 0.9412, 1),   # #7C6BF0 violet (primary)
+             (0.0549, 0.6471, 0.9137, 1),   # #0EA5E9 sky
+             (0.9608, 0.6196, 0.0431, 1),   # #F59E0B amber
+             (0.9255, 0.2824, 0.6, 1),      # #EC4899 pink
+             (0.0784, 0.7216, 0.651, 1),    # #14B8A6 teal
+             (0.9765, 0.451, 0.0863, 1)]    # #F97316 orange
 
 
 def nick_color(nick):
@@ -1810,7 +1821,7 @@ def avatar_label(nick, d, online=None):
     return root
 
 
-def card_bg(w, radius=(14,), color=(0.13, 0.17, 0.22, 1)):
+def card_bg(w, radius=(14,), color=CARD):
     """Скруглённая тёмная подложка под карточку."""
     with w.canvas.before:
         Color(*color)
@@ -1866,9 +1877,9 @@ class BubbleRow(BoxLayout):
             except Exception:
                 when = ""
 
-        bg = (0.16, 0.42, 0.74, 1) if mine else (0.17, 0.21, 0.27, 1)
-        fg = (1, 1, 1, 1) if mine else (0.89, 0.93, 0.96, 1)
-        tc = (0.80, 0.86, 0.92, 0.85) if mine else (0.52, 0.60, 0.68, 1)
+        bg = BUBBLE_MINE if mine else BUBBLE_THEIR
+        fg = (1, 1, 1, 1) if mine else TXT
+        tc = BUBBLE_TIME_MINE if mine else BUBBLE_TIME_THEIR
         radius = ([dp(18), dp(18), dp(18), dp(5)] if mine
                   else [dp(18), dp(18), dp(5), dp(18)])
 
@@ -4123,7 +4134,7 @@ class RegScreenMixin:
                          width=min(dp(352), Window.width - dp(32)),
                          padding=[dp(24), dp(24)],
                          spacing=dp(12))
-        card_bg(card, radius=(20,), color=(0.13, 0.16, 0.20, 1))
+        card_bg(card, radius=(20,), color=CARD)
         card.bind(minimum_height=card.setter("height"))
 
         # ---- логотип
@@ -4141,7 +4152,7 @@ class RegScreenMixin:
 
         sub = status_label()
         sub.halign = "center"
-        sub.text = "[color=" + "#7f91a4" + \
+        sub.text = "[color=" + MUTED + \
             "]P2P-мессенджер: чат и звонки без сервера[/color]"
         sub.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
         card.add_widget(sub)
@@ -4162,17 +4173,17 @@ class RegScreenMixin:
         card.add_widget(BoxLayout(size_hint=(1, None), height=dp(4)))
 
         # ---- кнопки
-        go = styled_button("Продолжить", (0.16, 0.44, 0.80, 1),
+        go = styled_button("Продолжить", ACCENT_BTN,
                            size_hint=(1, None), height=dp(50),
                            font_size=dp(15), radius=dp(14))
         go.bind(on_release=lambda i: self.try_continue())
         card.add_widget(go)
 
         check = styled_button("Проверить, свободен ли ник",
-                              (0.24, 0.28, 0.34, 1),
+                              GRAY_BTN,
                               size_hint=(1, None), height=dp(44),
                               font_size=dp(13), radius=dp(12))
-        check.color = (0.80, 0.85, 0.90, 1)
+        check.color = TXT
         check.bind(on_release=lambda i: self.do_check())
         card.add_widget(check)
 
@@ -4565,8 +4576,8 @@ class ChatViewMixin:
         sess = be.sessions.get(self.active_key) if self.active_key else None
         ok = sess is not None and sess.online
         self.send_btn.disabled = not ok
-        self.send_btn.fill = (0.16, 0.44, 0.80, 1) if ok \
-            else (0.20, 0.24, 0.30, 1)
+        self.send_btn.fill = ACCENT_BTN if ok \
+            else (0.1529, 0.1725, 0.2118, 1)
         self.send_btn.color = (1, 1, 1, 1) if ok else (1, 1, 1, 0.35)
         try:
             self.msg_input.disabled = not ok
@@ -4775,7 +4786,7 @@ class DrawerMixin:
         self.drawer_avatar = av.children[0]
         arow.add_widget(av)
         self.drawer_nick = Label(markup=True, text="[b]—[/b]",
-                                 color=(0.91, 0.93, 0.95, 1),
+                                 color=TXT,
                                  font_size=dp(18), halign="left",
                                  valign="middle")
         self.drawer_nick.bind(width=lambda i, w_: setattr(
@@ -4801,7 +4812,7 @@ class DrawerMixin:
         d.add_widget(set_row)
 
         addr_btn = styled_button("Скопировать мой адрес",
-                                 (0.24, 0.28, 0.34, 1),
+                                 GRAY_BTN,
                                  size_hint=(1, None), height=dp(44),
                                  font_size=dp(13), radius=dp(12))
         addr_btn.bind(on_release=lambda i: self.copy_addr())
@@ -4812,7 +4823,7 @@ class DrawerMixin:
         # ---- список чатов
         cap = status_label()
         cap.text = "[b]ЧАТЫ[/b]"
-        cap.color = (0.42, 0.48, 0.55, 1)
+        cap.color = TXT_MUTED
         d.add_widget(cap)
         scroll = ScrollView(do_scroll_x=False, bar_width=dp(3),
                             bar_color=(1, 1, 1, 0.15))
@@ -4824,7 +4835,7 @@ class DrawerMixin:
         d.add_widget(scroll)
 
         # ---- новый чат
-        self.new_chat_btn = styled_button("+  Новый чат", (0.16, 0.44, 0.80, 1),
+        self.new_chat_btn = styled_button("+  Новый чат", ACCENT_BTN,
                                           size_hint=(1, None), height=dp(48),
                                           font_size=dp(14), radius=dp(14))
         self.new_chat_btn.bind(on_release=lambda i: self.new_chat())
@@ -4886,7 +4897,7 @@ class DrawerMixin:
             mid = BoxLayout(orientation="vertical", size_hint=(1, 1),
                             spacing=dp(2))
             nl = Label(markup=True, text="[b]" + esc(s.nick) + "[/b]",
-                       color=(0.91, 0.93, 0.95, 1), font_size=dp(15),
+                       color=TXT, font_size=dp(15),
                        halign="left", valign="middle", size_hint_y=None,
                        height=dp(20))
             nl.bind(width=lambda i, w_: setattr(i, "text_size", (w_, None)))
@@ -4909,7 +4920,7 @@ class DrawerMixin:
             dots = styled_button("···", (0, 0, 0, 0),
                                  size_hint=(None, 1), width=dp(34),
                                  font_size=dp(18), radius=dp(10))
-            dots.color = (0.55, 0.62, 0.70, 1)
+            dots.color = TXT_MUTED
             dots.bind(on_release=lambda i, k=s.key: self.open_chat_menu(k))
             inner.add_widget(dots)
 
@@ -5099,9 +5110,9 @@ class EventsMixin:
 
 
 
-GREEN = (0.18, 0.48, 0.30, 1)
-RED = (0.55, 0.20, 0.22, 1)
-GRAY = (0.24, 0.28, 0.34, 1)
+GREEN = (0.2902, 0.8706, 0.502, 1)   # #4ADE80
+RED = (0.9725, 0.4431, 0.4431, 1)    # #F87171
+GRAY = (0.2275, 0.2549, 0.3137, 1)   # #3A4150
 
 
 class CallUiMixin:
@@ -5164,7 +5175,7 @@ class CallUiMixin:
             Color(0.04, 0.06, 0.09, 1)
             self._vid_bg = RoundedRectangle(pos=vbox.pos, size=vbox.size,
                                             radius=(dp(14),))
-            Color(0.30, 0.80, 0.49, 0.85)
+            Color(0.2902, 0.8706, 0.502, 0.85)
             self._vid_border = Line(rounded_rectangle=(0, 0, 1, 1, dp(14)),
                                     width=dp(1.2))
         vbox.bind(pos=self._vid_geom, size=self._vid_geom)
@@ -5181,14 +5192,14 @@ class CallUiMixin:
 
         nick_lbl = Label(markup=True,
                          text="[b]" + esc(nick) + "[/b]",
-                         color=(0.91, 0.93, 0.95, 1),
+                         color=TXT,
                          font_size=dp(22) if phone else dp(18),
                          size_hint_y=None,
                          height=dp(32) if phone else dp(26))
         card.add_widget(nick_lbl)
 
         self.call_status = Label(markup=True, text=esc(status_text),
-                                 color=(0.50, 0.57, 0.64, 1),
+                                 color=TXT_MUTED,
                                  font_size=dp(15) if phone else dp(14),
                                  size_hint_y=None,
                                  height=dp(26) if phone else dp(22))
@@ -5209,7 +5220,7 @@ class CallUiMixin:
             Color(0, 0, 0, 0.40)
             self._call_lvl_bg = RoundedRectangle(pos=lvl.pos, size=lvl.size,
                                                  radius=(dp(3),))
-            self._call_lvl_col = Color(0.30, 0.80, 0.49, 1)
+            self._call_lvl_col = Color(*GREEN_BTN)
             self._call_lvl = Rectangle(pos=lvl.pos, size=(0, dp(4)))
         self._call_lvl_frac = 0.0
         self._call_lvl_w = 0.0
@@ -5375,8 +5386,8 @@ class CallUiMixin:
         if self.call_open and self.call_status is not None:
             # ошибки (нет микрофона, нет звука) — крупно и красно, чтобы их
             # видно было
-            self.call_status.color = ((0.95, 0.45, 0.45, 1) if kind == "bad"
-                                      else (0.50, 0.57, 0.64, 1))
+            self.call_status.color = ((0.9725, 0.4431, 0.4431, 1) if kind == "bad"
+                                      else TXT_MUTED)
             self.call_status.text = esc(text)
         else:
             self.set_conn(text, kind)
@@ -5620,9 +5631,9 @@ class CallUiMixin:
                                                   b"")) // FRAME
             self._call_lvl_frac = max(0.0, min(1.0, depth / 25.0))
             if depth >= 15:
-                self._call_lvl_col.rgba = (0.30, 0.80, 0.49, 1)
+                self._call_lvl_col.rgba = (0.2902, 0.8706, 0.502, 1)
             elif depth >= 8:
-                self._call_lvl_col.rgba = (0.94, 0.71, 0.16, 1)
+                self._call_lvl_col.rgba = (0.9843, 0.749, 0.1412, 1)
             else:
                 self._call_lvl_col.rgba = (1.0, 0.42, 0.42, 1)
             fr.size = (self._call_lvl_w * self._call_lvl_frac, dp(4))
@@ -5725,7 +5736,7 @@ class ModalMixin:
             return
         cap = status_label()
         cap.text = "[b]СВЯЗЬ[/b]"
-        cap.color = (0.42, 0.48, 0.55, 1)
+        cap.color = TXT_MUTED
         try:
             _jni()
             android = True
@@ -5769,7 +5780,7 @@ class ModalMixin:
             r = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
             r.add_widget(self._modal_btn("Сохранить", ACCENT_BTN,
                                          lambda i: self.save_audio_settings()))
-            r.add_widget(self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+            r.add_widget(self._modal_btn("Отмена", GRAY_BTN,
                                          lambda i: self.close_modal()))
             return r
         if android:
@@ -5829,7 +5840,7 @@ class ModalMixin:
         row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         row.add_widget(self._modal_btn("Сохранить", ACCENT_BTN,
                                        lambda i: self.save_audio_settings()))
-        row.add_widget(self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+        row.add_widget(self._modal_btn("Отмена", GRAY_BTN,
                                        lambda i: self.close_modal()))
         self._show_modal("Настройки", [cap] + common
                          + [mic_cap, self._audio_spin_in,
@@ -5886,9 +5897,9 @@ class ModalMixin:
         self.modal_status = status
 
         row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-        row.add_widget(self._modal_btn("Открыть", (0.16, 0.44, 0.80, 1),
+        row.add_widget(self._modal_btn("Открыть", ACCENT_BTN,
                                        lambda i: self.try_connect()))
-        row.add_widget(self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+        row.add_widget(self._modal_btn("Отмена", GRAY_BTN,
                                        lambda i: self.close_modal()))
         self._show_modal("Новый чат", [self.peer_input, status, row])
 
@@ -5898,13 +5909,13 @@ class ModalMixin:
             return
         self.menu_key = key
         rows = [
-            self._modal_btn("Профиль", (0.24, 0.28, 0.34, 1),
+            self._modal_btn("Профиль", GRAY_BTN,
                             lambda i: self.open_profile(key)),
-            self._modal_btn("Переподключиться", (0.16, 0.44, 0.80, 1),
+            self._modal_btn("Переподключиться", ACCENT_BTN,
                             lambda i: self.menu_reconnect(key)),
-            self._modal_btn("Удалить чат", (0.55, 0.20, 0.22, 1),
+            self._modal_btn("Удалить чат", RED_BTN,
                             lambda i: self.menu_delete(key)),
-            self._modal_btn("Отмена", (0.24, 0.28, 0.34, 1),
+            self._modal_btn("Отмена", GRAY_BTN,
                             lambda i: self.close_modal()),
         ]
         sess = self.backend.sessions.get(key)
@@ -5960,9 +5971,9 @@ class ModalMixin:
                      + "\n[b]Адрес:[/b] " + (esc(addr) if addr else "неизвестен"))
 
         row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-        row.add_widget(self._modal_btn("Копировать адрес", (0.24, 0.28, 0.34, 1),
+        row.add_widget(self._modal_btn("Копировать адрес", GRAY_BTN,
                                        lambda i: self._copy_peer_addr(addr)))
-        row.add_widget(self._modal_btn("Закрыть", (0.24, 0.28, 0.34, 1),
+        row.add_widget(self._modal_btn("Закрыть", GRAY_BTN,
                                        lambda i: self.close_modal()))
         self.close_modal()
         self._show_modal("Профиль", [info, row])
@@ -5988,7 +5999,7 @@ class ModalMixin:
 class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
                  ComposeMixin, ModalMixin, CallUiMixin, EventsMixin, App):
     def build(self):
-        Window.clearcolor = (0.09, 0.11, 0.14, 1)
+        Window.clearcolor = BG
         try:
             Window.softinput_mode = "below_target"
         except Exception:
