@@ -66,7 +66,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -602,6 +602,72 @@ def _down2(pcm):
     return struct.pack("<%dh" % len(out), *out)
 
 
+# --------------------------------- v2.6.0: DSP-фильтры студийного качества
+
+class HighPassFilter:
+    """Однополюсный ФВЧ ~100 Гц: убирает гул сети/ветра/прикосновений."""
+
+    def __init__(self, rate=16000, cutoff=100.0):
+        # alpha = RC/(RC+dt): при cutoff=100 Гц, rate=16 кГц -> ~0.962.
+        # (коэффициент вида 1/(1+rate/2*pi*fc) — это ФНЧ, он бы ослабил
+        # и речь: 1 кГц тон 8000 -> ~120)
+        self.alpha = 1.0 / (1.0 + (2.0 * 3.14159265 * cutoff) / rate)
+        self.last_in = 0.0
+        self.last_out = 0.0
+
+    def process(self, pcm_bytes):
+        n = len(pcm_bytes) // 2
+        if not n:
+            return pcm_bytes
+        samples = struct.unpack("<%dh" % n, pcm_bytes)
+        out = []
+        for x in samples:
+            y = self.alpha * (self.last_out + x - self.last_in)
+            self.last_in = x
+            self.last_out = y
+            out.append(max(-32768, min(32767, int(y))))
+        return struct.pack("<%dh" % n, *out)
+
+
+class AGC:
+    """Автоусиление: тихий микрофон догоняет громкий (target RMS ~3000)."""
+
+    def __init__(self, target_rms=3000, max_gain=4.0):
+        self.target_rms = target_rms
+        self.max_gain = max_gain
+        self.gain = 1.0
+
+    def process(self, pcm_bytes):
+        n = len(pcm_bytes) // 2
+        if not n:
+            return pcm_bytes
+        samples = struct.unpack("<%dh" % n, pcm_bytes)
+        rms = (sum(x * x for x in samples) / n) ** 0.5
+        if rms > 10:
+            desired_gain = self.target_rms / rms
+            self.gain = 0.9 * self.gain + 0.1 * min(desired_gain,
+                                                    self.max_gain)
+        out = [max(-32768, min(32767, int(x * self.gain))) for x in samples]
+        return struct.pack("<%dh" % n, *out)
+
+
+def soft_clip(pcm_bytes):
+    """Мягкий клиппинг: громкие пики хрипят меньше, чем жёсткое срезание."""
+    n = len(pcm_bytes) // 2
+    if not n:
+        return pcm_bytes
+    samples = struct.unpack("<%dh" % n, pcm_bytes)
+    out = []
+    for x in samples:
+        v = x / 32768.0
+        if v > 0.7:
+            v = 0.7 + (v - 0.7) * 0.3
+        elif v < -0.7:
+            v = -0.7 + (v + 0.7) * 0.3
+        out.append(int(v * 32768.0))
+    return struct.pack("<%dh" % n, *out)
+
+
 # ------------------------------------------------- v2.0.0: HY-DTX / HY-FEC
 
 def _rms_int16(pcm):
@@ -634,6 +700,12 @@ def voice_rx_plan(rx_seq, value):
         cur = base64.b64decode(str(value.get("b") or ""))
     except Exception:
         cur = b""
+    if cur and value.get("z") == 1:
+        # v2.6.0: HD Voice по MQTT — кадр сжат zlib, распаковываем здесь
+        try:
+            cur = zlib.decompress(cur)
+        except Exception:
+            pass
     raw_s = value.get("s")
     if raw_s is None:
         # старый собеседник: пакет без номера — просто играем
@@ -651,6 +723,11 @@ def voice_rx_plan(rx_seq, value):
             prev = base64.b64decode(str(value["p"]))
         except Exception:
             prev = b""
+        if prev and value.get("z") == 1:
+            try:
+                prev = zlib.decompress(prev)
+            except Exception:
+                pass
         if prev:
             blobs = [prev] + ([cur] if cur else [])
             return s, blobs
@@ -2361,7 +2438,23 @@ class _WebRTCSession:
                 return frame
 
         self.track = MicTrack(self.q)
-        self.pc.addTrack(self.track)
+        # v2.6.0: Opus 64 кбит/с + inband FEC + minptime 10 (как в Telegram)
+        try:
+            from aiortc import RTCRtpSender
+            capabilities = RTCRtpSender.getCapabilities("audio")
+            for codec in capabilities.codecs:
+                if codec.name == "opus":
+                    codec.parameters.update(
+                        {"minptime": "10", "useinbandfec": "1",
+                         "maxaveragebitrate": "64000"})
+        except Exception:
+            pass
+        try:
+            transceiver = self.pc.addTransceiver("audio",
+                                                 direction="sendrecv")
+            transceiver.sender.replaceTrack(self.track)
+        except Exception:
+            self.pc.addTrack(self.track)
 
         @self.pc.on("connectionstatechange")
         async def _on_state():
@@ -2805,6 +2898,9 @@ class CallMixin:
         next_t = time.time()
         ka_t = 0.0
         fails = 0
+        # v2.6.0: DSP-обработка голоса (ФВЧ + AGC + soft-clip)
+        hpf = HighPassFilter()
+        agc = AGC()
         while True:
             call = self.call
             if call is None or call.get("stop"):
@@ -2849,6 +2945,11 @@ class CallMixin:
                     if rms >= _thr or hold:
                         if not hold:
                             call["vad_until"] = now + VAD_HOLD
+                        # v2.6.0: DSP ПОСЛЕ VAD-решения (до AGC шум тихий —
+                        # HY-DTX работает; в пакет уходит чистый голос)
+                        joined = hpf.process(joined)
+                        joined = agc.process(joined)
+                        joined = soft_clip(joined)
                         # --- HY-FEC: текущий такт + копия предыдущего ---
                         seq = call.setdefault("tx_seq", 0)
                         call["tx_seq"] = seq + 1
@@ -3033,7 +3134,6 @@ class CallMixin:
             return
         # v2.0.0: порядок кадров, FEC-восстановление и дедупликацию QoS1
         # считает чистая функция voice_rx_plan (проверяется тестами)
-        z_pcm = bool((value or {}).get("z"))   # HD Voice: MQTT-кадры сжаты zlib
         rate8 = (value or {}).get("r") == 8000   # v2.3.0: адаптивное 8 кГц
         new_seq, blobs = voice_rx_plan(call.get("rx_seq", -1), value)
         call["rx_seq"] = new_seq
@@ -3048,8 +3148,6 @@ class CallMixin:
                 d["fec_recovered"] = d.get("fec_recovered", 0) + 1
             for bl in blobs:
                 if bl:
-                    if z_pcm:
-                        bl = zlib.decompress(bl)
                     if rate8:
                         bl = _up2(bl)
                     audio.play(bl)   # bl — уже сырой PCM int16 (HD Voice)
@@ -3061,6 +3159,11 @@ class CallMixin:
         """Вкл/выкл вебку в активном звонке. True — камера запущена."""
         call = self.call
         if call is None or call.get("state") != "active":
+            return False
+        if str(call.get("key", "")).startswith("mqtt:"):
+            self.post(self.app.on_call_status,
+                      "Видео только в прямом P2P — релей видео не тянет",
+                      "warn")
             return False
         th = call.get("cam_thread")
         if th is not None and th.is_alive():
@@ -3093,6 +3196,8 @@ class CallMixin:
             self.post(self.app.on_video_state, False)
 
     def _send_video(self, call, seq, jpeg, mqtt):
+        if mqtt:
+            return   # v2.6.0: публичные MQTT-брокеры душат видео — блок
         if not mqtt:
             node = self.node
             if node is not None:
