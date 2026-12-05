@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -93,6 +93,9 @@ VM_RATE = 8000                 # ГС храним/шлём как 8 кГц мо
 VM_MAX_SEC = 60.0              # максимум записи, сек
 VM_MIN_SEC = 0.7               # короче — выбрасываем
 VM_RELAY_LIMIT = 900000        # предел base64-размера для реле
+VM_BARS = 28                   # столбиков в волне ГС (как в Telegram)
+VM_BAR_ON = (1, 1, 1, 0.95)    # проигранная часть волны
+VM_BAR_OFF = (1, 1, 1, 0.32)   # непроигранная часть волны
 
 ACCENT = (0.20, 0.56, 0.93, 1.0)
 OK = "#4dd07a"
@@ -712,6 +715,54 @@ def vm_save_wav(pcm, ts):
     return path
 
 
+def vm_waveform(pcm, n=VM_BARS):
+    """Волна ГС: n нормированных высот столбиков (0.14..1.0) из PCM 8 кГц."""
+    m = len(pcm) // 2
+    if m <= 0 or n <= 0:
+        return None
+    smp = array.array("h", pcm[:m * 2])
+    if sys.byteorder == "big":
+        smp.byteswap()
+    per = max(1, m // n)
+    out = []
+    for i in range(n):
+        chunk = smp[i * per:(i + 1) * per]
+        if len(chunk) > 400:
+            chunk = chunk[::len(chunk) // 400 + 1]
+        if not chunk:
+            out.append(0.0)
+            continue
+        acc = 0
+        for x in chunk:
+            acc += x * x
+        out.append((acc / len(chunk)) ** 0.5)
+    mx = max(out) or 1.0
+    return [max(0.14, min(1.0, v / mx)) for v in out]
+
+
+def vm_fallback_wave(ts, n=VM_BARS):
+    """Волна без файла (пока ГС не докачался): детерминированная из ts."""
+    seed = int(abs(float(ts) * 1000.0)) & 0x7FFFFFFF
+    out = []
+    for _ in range(n):
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append(0.25 + (seed % 70) / 100.0)
+    return out
+
+
+def vm_load_wave(path, n=VM_BARS):
+    """Реальная волна из wav-файла ГС; None если файла/звука нет."""
+    try:
+        w = wave.open(path, "rb")
+        try:
+            pcm = w.readframes(w.getnframes())
+        finally:
+            w.close()
+    except Exception:
+        return None
+    return vm_waveform(pcm, n)
+
+
 def vm_record_worker(st):
     """Запись ГС с микрофона в st["pcm"] (8 кГц моно int16).
 
@@ -834,9 +885,13 @@ def vm_play_worker(st):
             stream.start()
             off = 0
             step = rate // 10 * 2
+            total = max(len(frames), 1)
             while off < len(frames) and not st["stop"]:
                 stream.write(frames[off:off + step])
                 off += step
+                st["pos"] = min(1.0, off / total)
+            if off >= len(frames):
+                st["pos"] = 1.0
             stream.stop()
             stream.close()
         except Exception as e:
@@ -854,10 +909,14 @@ def vm_play_worker(st):
         track = AudioTrack(3, rate, ch, fmt, max(minb, FRAME * 4), 1)
         track.play()
         off = 0
+        total = max(len(frames), 1)
         while off < len(frames) and not st["stop"]:
             chunk = frames[off:off + FRAME]
             track.write(jb.playable(chunk), 0, len(chunk))
             off += FRAME
+            st["pos"] = min(1.0, off / total)
+        if off >= len(frames):
+            st["pos"] = 1.0
         track.stop()
         track.release()
     except Exception as e:
@@ -1813,10 +1872,16 @@ class BubbleRow(BoxLayout):
         radius = ([dp(18), dp(18), dp(18), dp(5)] if mine
                   else [dp(18), dp(18), dp(5), dp(18)])
 
-        self._lb = Label(text=body, markup=True, color=fg, halign="left",
-                         valign="middle", font_size=dp(15),
-                         size_hint=(None, None), size=(dp(30), dp(20)))
-        self._lb.bind(texture_size=self._fit)
+        self._vm_bars = []
+        self._vm_btn = None
+        self._vm_ev = None
+        if self.voice_ts is not None:
+            self._lb = None
+        else:
+            self._lb = Label(text=body, markup=True, color=fg, halign="left",
+                             valign="middle", font_size=dp(15),
+                             size_hint=(None, None), size=(dp(30), dp(20)))
+            self._lb.bind(texture_size=self._fit)
 
         self._tl = Label(text=when, markup=True,
                          color=tc, font_size=dp(10),
@@ -1824,20 +1889,69 @@ class BubbleRow(BoxLayout):
                          size_hint=(1, None), height=dp(14))
         self._tl.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
 
-        self.bubble = BoxLayout(orientation="vertical",
-                                size_hint=(None, None),
-                                size=(dp(60), dp(50)),
-                                padding=[dp(12), dp(6)])
-        with self.bubble.canvas.before:
-            Color(*bg)
-            self._rect = RoundedRectangle(pos=self.bubble.pos,
-                                          size=self.bubble.size,
-                                          radius=radius)
-        rect = self._rect
-        self.bubble.bind(pos=lambda i, p: setattr(rect, "pos", p),
-                         size=lambda i, s: setattr(rect, "size", s))
-        self.bubble.add_widget(self._lb)
-        self.bubble.add_widget(self._tl)
+        if self.voice_ts is not None:
+            # v2.7.1: ГС в стиле Telegram — play/pause + волна + длительность
+            bw = min(max(Window.width * 0.72 - dp(80), dp(170)), dp(250))
+            self.bubble = BoxLayout(orientation="vertical",
+                                    size_hint=(None, None),
+                                    size=(bw, dp(54)),
+                                    padding=[dp(10), dp(6)], spacing=dp(2))
+            with self.bubble.canvas.before:
+                Color(*bg)
+                self._rect = RoundedRectangle(pos=self.bubble.pos,
+                                              size=self.bubble.size,
+                                              radius=radius)
+            rect = self._rect
+            self.bubble.bind(pos=lambda i, p: setattr(rect, "pos", p),
+                             size=lambda i, s: setattr(rect, "size", s))
+            vrow = BoxLayout(orientation="horizontal", spacing=dp(8))
+            self._vm_btn = RoundButton(
+                text="\u25b6", font_size=dp(14), color=(1, 1, 1, 1),
+                fill=(1, 1, 1, 0.20), size_hint=(None, 1), width=dp(34),
+                radius=dp(11))
+            self._vm_btn.bind(on_release=self._vm_toggle)
+            vrow.add_widget(self._vm_btn)
+            wf = BoxLayout(orientation="horizontal", spacing=dp(2))
+            heights = (vm_load_wave(vm_path(self.voice_ts))
+                       or vm_fallback_wave(self.voice_ts))
+            for h in heights:
+                b = Widget(size_hint=(1, 1))
+                b.size_hint_y = max(0.14, float(h))
+                with b.canvas.before:
+                    col = Color(*VM_BAR_OFF)
+                    r = RoundedRectangle(pos=b.pos, size=b.size,
+                                         radius=[dp(1)])
+                b.bind(pos=lambda i, p, rr=r: setattr(rr, "pos", p),
+                       size=lambda i, s, rr=r: setattr(rr, "size", s))
+                wf.add_widget(b)
+                self._vm_bars.append(col)
+            vrow.add_widget(wf)
+            dur = ""
+            try:
+                dur = str(text or "").split()[-1]
+            except Exception:
+                dur = ""
+            vrow.add_widget(Label(text=dur, color=fg, bold=True,
+                                  font_size=dp(11), size_hint=(None, 1),
+                                  width=dp(36), halign="right",
+                                  valign="middle"))
+            self.bubble.add_widget(vrow)
+            self.bubble.add_widget(self._tl)
+        else:
+            self.bubble = BoxLayout(orientation="vertical",
+                                    size_hint=(None, None),
+                                    size=(dp(60), dp(50)),
+                                    padding=[dp(12), dp(6)])
+            with self.bubble.canvas.before:
+                Color(*bg)
+                self._rect = RoundedRectangle(pos=self.bubble.pos,
+                                              size=self.bubble.size,
+                                              radius=radius)
+            rect = self._rect
+            self.bubble.bind(pos=lambda i, p: setattr(rect, "pos", p),
+                             size=lambda i, s: setattr(rect, "size", s))
+            self.bubble.add_widget(self._lb)
+            self.bubble.add_widget(self._tl)
 
         row = BoxLayout(size_hint_y=None, height=self.bubble.height)
         if mine:
@@ -1851,6 +1965,8 @@ class BubbleRow(BoxLayout):
 
     # подгон ширины текста под texture_size
     def _fit(self, i, ts):
+        if self.voice_ts is not None:
+            return
         frac = 0.8 if Window.width > Window.height else 0.72
         maxw = max(Window.width * frac - dp(24), dp(60))
         w = min(max(ts[0], dp(30)), maxw)
@@ -1858,20 +1974,61 @@ class BubbleRow(BoxLayout):
 
     # при изменении ширины окна — пересчитать перенос строк
     def _rewrap(self, *a):
+        if self.voice_ts is not None or self._lb is None:
+            return
         self._lb.text_size = (None, None)
 
     def on_touch_down(self, touch):
-        # v2.7.0: тап по пузырю ГС — воспроизведение
+        # v2.7.1: тап по пузырю ГС — play/pause (кнопка обрабатывает себя)
         if (self.voice_ts is not None
                 and self.bubble.collide_point(*touch.pos)):
-            try:
-                app = App.get_running_app()
-                if app is not None:
-                    app.play_voice_msg(self.voice_ts)
-                    return True
-            except Exception:
-                pass
+            if (self._vm_btn is not None
+                    and self._vm_btn.collide_point(*touch.pos)):
+                return super(BubbleRow, self).on_touch_down(touch)
+            self._vm_toggle()
+            return True
         return super(BubbleRow, self).on_touch_down(touch)
+
+    def _vm_toggle(self, *a):
+        try:
+            app = App.get_running_app()
+            if app is None:
+                return
+            pl = getattr(app, "_vm_play", None)
+            if pl is not None and pl.get("ts") == self.voice_ts:
+                app.stop_voice_play()
+                self._vm_update()
+                return
+            if app.play_voice_msg(self.voice_ts):
+                self._vm_ensure_tick()
+                self._vm_update()
+        except Exception:
+            pass
+
+    def _vm_ensure_tick(self):
+        if self._vm_ev is None:
+            self._vm_ev = Clock.schedule_interval(self._vm_update, 0.08)
+
+    def _vm_update(self, dt=None):
+        """Прокраска волны по прогрессу из app._vm_play."""
+        playing = False
+        pos = 0.0
+        try:
+            app = App.get_running_app()
+            pl = getattr(app, "_vm_play", None) if app else None
+            if pl is not None and pl.get("ts") == self.voice_ts:
+                pos = float(pl["st"].get("pos") or 0.0)
+                playing = 0.0 < pos < 1.0
+        except Exception:
+            playing = False
+        if self._vm_btn is not None:
+            self._vm_btn.text = "\u23f8" if playing else "\u25b6"
+        k = int(round(pos * len(self._vm_bars))) if playing else 0
+        for i, col in enumerate(self._vm_bars):
+            col.rgba = VM_BAR_ON if i < k else VM_BAR_OFF
+        if not playing and self._vm_ev is not None:
+            self._vm_ev.cancel()
+            self._vm_ev = None
 
 # ----------------------------------------------------------------------
 # СЕТЬ: очередь событий
@@ -4550,10 +4707,10 @@ class ComposeMixin:
         self.backend.send_voice_msg(st["key"], pcm, dur)
 
     def play_voice_msg(self, ts):
-        """Тап по пузырю ГС — играем запись с диска."""
+        """Играем ГС с диска. Возвращает True, если воспроизведение начато."""
         prev = getattr(self, "_vm_play", None)
         if prev is not None:
-            prev["stop"] = True
+            prev["st"]["stop"] = True
             thr = prev.get("thr")
             if thr is not None:
                 thr.join(timeout=1.0)
@@ -4561,13 +4718,26 @@ class ComposeMixin:
         path = vm_path(ts)
         if not os.path.exists(path):
             self.set_conn("Файл ГС не найден на этом устройстве", "warn")
-            return
-        st = {"stop": False, "path": path, "err": "", "thr": None}
+            return False
+        st = {"stop": False, "path": path, "err": "", "pos": 0.0, "thr": None}
         thr = threading.Thread(target=vm_play_worker, args=(st,),
                                daemon=True)
         st["thr"] = thr
-        self._vm_play = st
+        self._vm_play = {"ts": ts, "st": st, "thr": thr}
         thr.start()
+        return True
+
+    def stop_voice_play(self):
+        """Остановить текущее воспроизведение ГС (если играет)."""
+        prev = getattr(self, "_vm_play", None)
+        if prev is None:
+            return False
+        prev["st"]["stop"] = True
+        thr = prev.get("thr")
+        if thr is not None:
+            thr.join(timeout=1.0)
+        self._vm_play = None
+        return True
 
 # ----------------------------------------------------------------------
 # UI: выдвижная панель
