@@ -66,7 +66,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4375,7 +4375,10 @@ class EventsMixin:
         self.my_addr = be.my_addr()
 
     def on_node_failed(self, err):
-        self.set_conn("Сеть не запустилась — смотри консоль", "bad")
+        # v2.6.1: чаще всего это отсутствие librats (Android) — прикладной
+        # режим "только ретранслятор" полностью рабочий
+        self.set_conn("Прямой P2P недоступен — работаем через ретранслятор",
+                      "warn")
 
     def on_registered(self):
         self.sm.current = "chat"
@@ -5381,19 +5384,16 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
 print("HEARYOU v" + VERSION + ": старт")
 
 if IMPORT_ERROR:
-    print("Не удалось загрузить librats:")
-    print(IMPORT_ERROR)
+    # v2.6.1: librats ставится не везде (на Android готовых сборок нет) —
+    # НЕ завершаемся: работаем в MQTT-режиме (чаты/звонки через релей).
+    print("librats недоступен — режим ретранслятора (MQTT):", IMPORT_ERROR)
     try:
         with open(os.path.join(os.path.expanduser("~"), "hearyou_error.txt"),
                   "w", encoding="utf-8") as fp:
-            fp.write(IMPORT_ERROR)
+            fp.write("librats недоступен (режим ретранслятора): "
+                     + IMPORT_ERROR)
     except Exception:
         pass
-    try:
-        input("[Нажми Enter чтобы закрыть] ")
-    except Exception:
-        pass
-    raise SystemExit(1)
 
 try:
     HearyouApp().run()
