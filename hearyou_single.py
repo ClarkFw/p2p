@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.6"
+VERSION = "2.6.7"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -3064,6 +3064,11 @@ class CallMixin:
                 self._cleanup_call()
                 self.post(self.app.on_call_ended, key,
                           "Абонент занят" if busy else "Вызов отклонён")
+        elif act == "video":
+            # v2.6.7: собеседник включил/выключил свою камеру
+            if call and call.get("id") == cid:
+                self.post(self.app.on_peer_video,
+                          bool((value or {}).get("on")))
         elif act == "end":
             # закрываем даже если id не совпал — карточка не должна виснуть
             if call and (call.get("id") == cid or call.get("key") == pid):
@@ -3180,11 +3185,21 @@ class CallMixin:
         th = call.get("cam_thread")
         if th is not None and th.is_alive():
             self._stop_camera()
+            try:   # v2.6.7: сообщить собеседнику, что камера выключена
+                self._signal(call["key"], {"a": "video",
+                                           "id": call.get("id"), "on": 0})
+            except Exception:
+                pass
             return False
         call["cam_stop"] = False
         th = threading.Thread(target=self._cam_loop, args=(call,), daemon=True)
         call["cam_thread"] = th
         th.start()
+        try:   # v2.6.7: сообщить собеседнику, что камера включена
+            self._signal(call["key"], {"a": "video",
+                                       "id": call.get("id"), "on": 1})
+        except Exception:
+            pass
         return True
 
     def _stop_camera(self):
@@ -4885,6 +4900,26 @@ class CallUiMixin:
         if self.call_open:
             self._set_call_buttons("active")
 
+    def on_peer_video(self, on):
+        """v2.6.7: собеседник включил/выключил свою камеру (сигнал a=="video")."""
+        if not on and getattr(self, "_vid_shown", False):
+            self._vid_shown = False
+            vbox = getattr(self, "_vid_box", None)
+            if vbox is not None:
+                vbox.opacity = 0
+                vbox.height = dp(1)
+            img = getattr(self, "_vid_img", None)
+            if img is not None:
+                img.texture = None
+            av = getattr(self, "_call_av", None)
+            d = getattr(self, "_call_av_size", None)
+            if av is not None and d:
+                av.opacity = 1
+                av.size_hint = (None, None)
+                av.size = (d, d)
+        if self.call_open:
+            self._set_call_buttons("active")
+
     def on_video_frame(self, jpeg):
         if not self.call_open or not jpeg:
             return
@@ -4918,6 +4953,7 @@ class CallUiMixin:
                         pass
                 return
         img.texture = tex
+        img.canvas.ask_update()   # v2.6.7: явная перерисовка
         if not self._vid_shown:
             try:
                 self._vid_shown = True
