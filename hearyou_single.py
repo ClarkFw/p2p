@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.8.1"
+VERSION = "2.9.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -2002,8 +2002,10 @@ class BubbleRow(BoxLayout):
     def _fit(self, i, ts):
         if self.voice_ts is not None:
             return
+        # v2.9.0: ориентируемся на реальную ширину колонки чата, не окна
+        base = self.width if self.width > dp(150) else Window.width
         frac = 0.8 if Window.width > Window.height else 0.72
-        maxw = max(Window.width * frac - dp(24), dp(60))
+        maxw = max(base * frac - dp(24), dp(60))
         w = min(max(ts[0], dp(30)), maxw)
         i.size = (w, max(ts[1], dp(18)))
 
@@ -4309,8 +4311,7 @@ class RegScreenMixin:
 
 
 class _RootFL(FloatLayout):
-    """v2.3.0: корневой layout со свайп-жестами drawer — от левого края
-    открыть, влево при открытом — закрыть."""
+    """v2.9.0: свайп вправо на телефоне возвращает из переписки к чатам."""
 
     def __init__(self, app=None, **kw):
         super(_RootFL, self).__init__(**kw)
@@ -4320,15 +4321,13 @@ class _RootFL(FloatLayout):
         app = self.app
         if (app is not None
                 and not getattr(touch, "is_mouse_scrolling", True)
-                and not app.modal_open and not app.call_open):
-            if (not app.drawer_open and touch.dx > 0
-                    and touch.sx < 0.08
-                    and abs(touch.dy) < abs(touch.dx) * 1.5):
-                app.open_drawer()
-                return True
-            if (app.drawer_open and touch.dx < 0
-                    and abs(touch.dy) < abs(touch.dx) * 1.5):
-                app.close_drawer()
+                and not app.modal_open and not app.call_open
+                and is_phone()
+                and getattr(app, "_chat_page_open", False)):
+            tot_dx = touch.sx - getattr(touch, "ox", touch.sx)
+            tot_dy = touch.sy - getattr(touch, "oy", touch.sy)
+            if tot_dx > 0.12 and abs(tot_dy) < abs(tot_dx) * 0.8:
+                app.close_chat_page()
                 return True
         return super(_RootFL, self).on_touch_move(touch)
 
@@ -4353,8 +4352,15 @@ class ChatScreenMixin:
     def build_chat_screen(self):
         root = _RootFL(self)
         self.chat_root = root
+        phone = is_phone()
 
-        main = BoxLayout(orientation="vertical")
+        # v2.9.0: страница переписки (шапка + лента + ввод).
+        # ПК — стоит справа от постоянного сайдбара;
+        # телефон — выезжает справа поверх списка чатов.
+        main = BoxLayout(orientation="vertical", size_hint=(None, 1))
+        self.conv_page = main
+        if phone:
+            main.pos = (Window.width, 0)
 
         # ---- шапка (тёмная панель с тонкой нижней границей)
         header = BoxLayout(size_hint=(1, None),
@@ -4372,9 +4378,11 @@ class ChatScreenMixin:
             size=lambda i, s: (setattr(self._hdr_bg, "size", s),
                                setattr(self._hdr_ln, "size", (s[0], dp(1)))))
 
-        burger = icon_button("≡")
-        burger.bind(on_release=lambda i: self.toggle_drawer())
-        header.add_widget(burger)
+        # v2.9.0: телефон — «назад» к списку чатов; ПК — сайдбар и так виден
+        if phone:
+            back = icon_button("\u2190")
+            back.bind(on_release=lambda i: self.close_chat_page())
+            header.add_widget(back)
 
         # аватар активного чата (обновляется из update_title)
         self.header_av_holder = AnchorLayout(size_hint=(None, 1), width=dp(44))
@@ -4485,8 +4493,16 @@ class ChatScreenMixin:
                                        size_hint_y=None, height=dp(48))
         self.peer_input.bind(on_text_validate=lambda i: self.try_connect())
 
-        # ---- выдвижная панель
-        self._build_drawer(root)
+        # ---- v2.9.0: страница чатов (сайдбар)
+        self._build_sidebar(root, phone)
+
+        # ---- геометрия страниц
+        if phone:
+            root.bind(size=self._pages_sync, pos=self._pages_sync)
+            Clock.schedule_once(self._pages_sync, 0)
+        else:
+            root.bind(size=self._pc_sync, pos=self._pc_sync)
+            Clock.schedule_once(self._pc_sync, 0)
         return root
 
     def _on_kb_height(self, win, h):
@@ -4854,11 +4870,13 @@ class ComposeMixin:
 
 
 class DrawerMixin:
-    def _build_drawer(self, root):
-        w = dp(292)
-        self.drawer_w = w
+    def _build_sidebar(self, root, phone):
+        """v2.9.0: панель чатов. ПК — всегда видна слева (280dp),
+        телефон — отдельный экран на всю ширину."""
+        w = root.width if phone else dp(280)
+        self._sb_w = w
         d = BoxLayout(orientation="vertical", size_hint=(None, 1), width=w,
-                      pos=(-w, 0), padding=[dp(12), dp(12)], spacing=dp(10))
+                      pos=(0, 0), padding=[dp(12), dp(12)], spacing=dp(10))
         with d.canvas.before:
             Color(*SURFACE)
             self._drawer_bg = Rectangle(pos=d.pos, size=d.size)
@@ -4939,30 +4957,42 @@ class DrawerMixin:
         root.add_widget(d)
 
     # ---------------------------------------------------------------- открыть/закрыть
-    def toggle_drawer(self):
-        if self.drawer_open:
-            self.close_drawer()
-        else:
-            self.open_drawer()
+    # ------------------- v2.9.0: навигация «список чатов ↔ переписка»
+    def open_chat_page(self, *a):
+        """Телефон: показать переписку (страница выезжает справа)."""
+        if not is_phone() or self._chat_page_open:
+            return
+        self._chat_page_open = True
+        r = self.chat_root
+        Animation(x=r.x, d=0.18, t="out_quad").start(self.conv_page)
 
-    def open_drawer(self):
-        self.refresh_chat_list()
-        self.drawer_open = True
-        Animation(x=0, d=0.18, t="out_quad").start(self.drawer)
-        if self._drawer_scrim is None:
-            self._drawer_scrim = Scrim(cb=self.close_drawer)
-            self.chat_root.add_widget(self._drawer_scrim)
-            # панель — поверх затемнения
-            self.chat_root.remove_widget(self.drawer)
-            self.chat_root.add_widget(self.drawer)
+    def close_chat_page(self, *a):
+        """Телефон: вернуться к списку чатов."""
+        if not is_phone() or not self._chat_page_open:
+            return
+        self._chat_page_open = False
+        try:
+            self.msg_input.focus = False
+        except Exception:
+            pass
+        r = self.chat_root
+        Animation(x=r.x + r.width, d=0.18, t="out_quad").start(self.conv_page)
 
-    def close_drawer(self):
-        self.drawer_open = False
-        Animation(x=-self.drawer_w, d=0.18, t="out_quad").start(self.drawer)
-        if self._drawer_scrim is not None:
-            self.chat_root.remove_widget(self._drawer_scrim)
-            self._drawer_scrim.clear_widgets()
-            self._drawer_scrim = None
+    def _pages_sync(self, *a):
+        """Телефон: обе страницы на всю ширину окна."""
+        r = self.chat_root
+        w = r.width
+        self.drawer.width = w
+        self.conv_page.width = w
+        self.conv_page.x = r.x + (0 if self._chat_page_open else w)
+
+    def _pc_sync(self, *a):
+        """ПК: сайдбар слева фиксированной ширины, переписка справа."""
+        r = self.chat_root
+        self.drawer.width = self._sb_w
+        self.drawer.x = r.x
+        self.conv_page.width = r.width - self._sb_w
+        self.conv_page.x = r.x + self._sb_w
 
     # ---------------------------------------------------------------- список
     def refresh_chat_list(self):
@@ -5024,11 +5054,11 @@ class DrawerMixin:
 
     # ---------------------------------------------------------------- действия
     def new_chat(self):
-        self.close_drawer()
+        self.close_chat_page()
         self.open_new_chat()
 
     def delete_chat(self, key):
-        self.close_drawer()
+        self.close_chat_page()
         self.backend.delete_session(key)
 
     def switch_chat(self, key):
@@ -5041,11 +5071,12 @@ class DrawerMixin:
             self.msg_input.text = ""
         except AttributeError:
             pass
-        self.close_drawer()
         self.update_title()
         self.rebuild_messages()
         self.update_send_btn()
         self.refresh_chat_list()
+        # v2.9.0: телефон — после выбора чата показываем переписку
+        self.open_chat_page()
 
 # ----------------------------------------------------------------------
 # UI: события сети
@@ -6117,8 +6148,7 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
         self.nick_ev = None
         self._nick_state = None
         self.active_key = None
-        self.drawer_open = False
-        self._drawer_scrim = None
+        self._chat_page_open = False
         self.modal_open = False
         self.modal_status = None
         self._modal_widgets = []
@@ -6179,8 +6209,9 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
             return False
         if self.call_open:
             return False
-        if self.drawer_open:
-            self.close_drawer()
+        # v2.9.0: телефон — «Назад» возвращает из переписки к списку чатов
+        if is_phone() and self._chat_page_open:
+            self.close_chat_page()
             return True
         if self.modal_open:
             self.close_modal()
