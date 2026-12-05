@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.9.3"
+VERSION = "3.0.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -1825,12 +1825,13 @@ def avatar_label(nick, d, online=None):
     root = FloatLayout(size_hint=(None, None), size=(d, d))
     dd = max(d * 0.26, dp(11))
     with root.canvas:
-        Color(*nick_color(nick))
+        _av_col = Color(*nick_color(nick))
         circ = Ellipse(size=(d, d), pos=root.pos)
         dot = None
         if online is not None:
             Color(*(ONLINE_DOT if online else OFFLINE_DOT))
             dot = Ellipse(size=(dd, dd))
+    root._av_col = _av_col  # v3.0.0: цвет можно менять извне (свой аватар)
 
     def _sync(i, _v=None):
         circ.pos = i.pos
@@ -4398,6 +4399,11 @@ class ChatScreenMixin:
             back = icon_button("\u2190")
             back.bind(on_release=lambda i: self.close_chat_page())
             header.add_widget(back)
+        else:
+            # v3.0.0: ПК — показать/скрыть панель чатов
+            burger = icon_button("\u2261")
+            burger.bind(on_release=lambda i: self.toggle_sidebar())
+            header.add_widget(burger)
 
         # аватар активного чата (обновляется из update_title)
         self.header_av_holder = AnchorLayout(size_hint=(None, 1), width=dp(44))
@@ -4423,6 +4429,10 @@ class ChatScreenMixin:
                                font=dp(13) if is_phone() else dp(14))
         call_btn.bind(on_release=lambda i: self.start_call())
         header.add_widget(call_btn)
+        # v3.0.0: шестерёнка настроек в шапке диалога
+        hdr_gear = gear_button(48)
+        hdr_gear.bind(on_release=lambda i: self.open_audio_settings())
+        header.add_widget(hdr_gear)
         main.add_widget(header)
 
         # ---- лента сообщений (FloatLayout: скролл + плашка «новые»)
@@ -4936,46 +4946,32 @@ class DrawerMixin:
                                           (dp(1), s[1]))))
         self.drawer = d
 
-        # ---- шапка профиля
-        dhead = BoxLayout(orientation="vertical", size_hint=(1, None),
-                          spacing=dp(6))
-        arow = BoxLayout(size_hint=(1, None), height=dp(60), spacing=dp(12))
-        av = avatar_label("", dp(52))
+        # ---- v3.0.0: минимум — свой аватар (тап -> профиль) и кнопка «+»
+        top = BoxLayout(size_hint=(1, None), height=dp(52), spacing=dp(10))
+        av = avatar_label("", dp(48))
         av.pos_hint = {"center_y": 0.5}
+        try:
+            av._av_col.rgba = self._my_acolor()
+        except Exception:
+            pass
+        self._drawer_av = av
         self.drawer_avatar = av.children[0]
-        arow.add_widget(av)
-        self.drawer_nick = Label(markup=True, text="[b]—[/b]",
-                                 color=TXT,
-                                 font_size=dp(18), halign="left",
-                                 valign="middle")
-        self.drawer_nick.bind(width=lambda i, w_: setattr(
-            i, "text_size", (w_, None)))
-        arow.add_widget(self.drawer_nick)
-        dhead.add_widget(arow)
 
-        self.drawer_nat = status_label()
-        self.drawer_nat.text = "Сеть: запуск…"
-        dhead.add_widget(self.drawer_nat)
-        brand = status_label()
-        brand.text = "[color=" + MUTED + "]HEARYOU v" + VERSION + "[/color]"
-        dhead.add_widget(brand)
-        d.add_widget(dhead)
-
-        set_row = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
-        gear = gear_button()
-        gear.bind(on_release=lambda i: self.open_audio_settings())
-        set_row.add_widget(gear)
-        set_cap = status_label()
-        set_cap.text = "[b]Настройки связи[/b]"
-        set_row.add_widget(set_cap)
-        d.add_widget(set_row)
-
-        addr_btn = styled_button("Скопировать мой адрес",
-                                 GRAY_BTN,
-                                 size_hint=(1, None), height=dp(48),
-                                 font_size=dp(13), radius=dp(12))
-        addr_btn.bind(on_release=lambda i: self.copy_addr())
-        d.add_widget(addr_btn)
+        def _open_prof(w, touch):
+            if w.collide_point(*touch.pos):
+                self.open_profile_screen()
+                return True
+            return False
+        av.bind(on_touch_down=_open_prof)
+        top.add_widget(av)
+        top.add_widget(Widget(size_hint=(1, 1)))
+        plus = icon_button("+", ACCENT_BTN, font=26)
+        plus.size_hint_y = None
+        plus.height = dp(48)
+        plus.bind(on_release=lambda i: self.new_chat())
+        self.new_chat_btn = plus
+        top.add_widget(plus)
+        d.add_widget(top)
 
         d.add_widget(divider())
 
@@ -4992,13 +4988,6 @@ class DrawerMixin:
             "height"))
         scroll.add_widget(self.chat_list_grid)
         d.add_widget(scroll)
-
-        # ---- новый чат
-        self.new_chat_btn = styled_button("+  Новый чат", ACCENT_BTN,
-                                          size_hint=(1, None), height=dp(48),
-                                          font_size=dp(14), radius=dp(14))
-        self.new_chat_btn.bind(on_release=lambda i: self.new_chat())
-        d.add_widget(self.new_chat_btn)
 
         root.add_widget(d)
 
@@ -5024,6 +5013,175 @@ class DrawerMixin:
         r = self.chat_root
         Animation(x=r.x + r.width, d=0.18, t="out_quad").start(self.conv_page)
 
+    # --------------------------------------- v3.0.0: панель, профиль, аватар
+    def toggle_sidebar(self, *a):
+        """ПК: показать/скрыть панель чатов."""
+        if is_phone() or getattr(self, "chat_root", None) is None:
+            return
+        self._sb_visible = not getattr(self, "_sb_visible", True)
+        self._pc_sync()
+
+    def _my_acolor(self):
+        """Цвет своего аватара: сохранённый выбор или по хешу ника."""
+        try:
+            idx = int(load_json(CONFIG_PATH, {}).get("avatar_color", -1))
+        except Exception:
+            idx = -1
+        if 0 <= idx < len(AV_COLORS):
+            return AV_COLORS[idx]
+        try:
+            return nick_color(self.backend.my_nick or "")
+        except Exception:
+            return AV_COLORS[0]
+
+    def _pick_acolor(self, idx):
+        """Выбор цвета аватара в профиле — применяется сразу."""
+        cfg = load_json(CONFIG_PATH, {})
+        cfg["avatar_color"] = int(idx)
+        save_json(CONFIG_PATH, cfg)
+        for w in (getattr(self, "_prof_av", None),
+                  getattr(self, "_drawer_av", None)):
+            try:
+                w._av_col.rgba = AV_COLORS[int(idx)]
+            except Exception:
+                pass
+
+    def open_profile_screen(self):
+        """v3.0.0: профиль на весь экран — аватар, описание, адрес, настройки."""
+        if self.call_open or getattr(self, "_prof_open", False):
+            return
+        self.close_modal()
+        r = self.chat_root
+        if r is None:
+            return
+        self._prof_open = True
+        be = self.backend
+        pf = BoxLayout(orientation="vertical",
+                       padding=[dp(12), dp(10)], spacing=dp(6))
+        with pf.canvas.before:
+            Color(*BG)
+            pf._bg = Rectangle(pos=pf.pos, size=pf.size)
+        pf.bind(pos=lambda i, p: setattr(i._bg, "pos", p),
+                size=lambda i, s: setattr(i._bg, "size", s))
+        self._prof_screen = pf
+
+        hrow = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(8))
+        back = icon_button("\u2190")
+        back.bind(on_release=lambda i: self.close_profile_screen())
+        hrow.add_widget(back)
+        ttl = Label(markup=True, text="[b]Профиль[/b]",
+                    color=TXT, font_size=dp(17), halign="left",
+                    valign="middle")
+        ttl.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+        hrow.add_widget(ttl)
+        pf.add_widget(hrow)
+
+        sc = ScrollView(do_scroll_x=False, bar_width=dp(3),
+                        bar_color=(1, 1, 1, 0.15))
+        inner = BoxLayout(orientation="vertical", size_hint_y=None,
+                          padding=[dp(4), dp(10)], spacing=dp(12))
+        inner.bind(minimum_height=inner.setter("height"))
+        sc.add_widget(inner)
+        pf.add_widget(sc)
+
+        card = BoxLayout(orientation="vertical", size_hint=(None, None),
+                         size=(dp(320), dp(230)), spacing=dp(10),
+                         padding=[dp(14), dp(12)],
+                         pos_hint={"center_x": 0.5})
+        card_bg(card, radius=(16,))
+        av = avatar_label(be.my_nick or "", dp(92))
+        try:
+            av._av_col.rgba = self._my_acolor()
+        except Exception:
+            pass
+        self._prof_av = av
+        avh = AnchorLayout(size_hint=(1, None), height=dp(96))
+        avh.add_widget(av)
+        card.add_widget(avh)
+        nick = Label(markup=True,
+                     text="[b]" + esc(be.my_nick or "—") + "[/b]",
+                     color=TXT, font_size=dp(20), halign="center",
+                     valign="middle", size_hint_y=None, height=dp(28))
+        card.add_widget(nick)
+        cap = status_label()
+        cap.text = "Цвет аватара"
+        cap.halign = "center"
+        card.add_widget(cap)
+        crow = BoxLayout(size_hint=(1, None), height=dp(36), spacing=dp(12))
+        for idx, col in enumerate(AV_COLORS):
+            dot = RoundButton(radius=15, size_hint=(None, None),
+                              size=(dp(30), dp(30)), fill=col)
+            dot.bind(on_release=lambda i, _i=idx: self._pick_acolor(_i))
+            crow.add_widget(dot)
+        card.add_widget(crow)
+        inner.add_widget(card)
+
+        self._prof_nat = status_label()
+        self._prof_nat.halign = "center"
+        try:
+            self._prof_nat.text = be.nat_line() + "\n" + be.mqtt_line()
+        except Exception:
+            self._prof_nat.text = ""
+        inner.add_widget(self._prof_nat)
+
+        bio_cap = status_label()
+        bio_cap.text = "[b]О себе[/b]"
+        inner.add_widget(bio_cap)
+        self._prof_bio = styled_input(multiline=True, size_hint=(1, None),
+                                      height=dp(84), font_size=dp(14))
+        self._prof_bio.text = str(load_json(CONFIG_PATH, {}).get("bio") or "")
+        inner.add_widget(self._prof_bio)
+
+        bsave = styled_button(
+            "Сохранить описание",
+            ACCENT_BTN, size_hint=(1, None), height=dp(48),
+            font_size=dp(14), radius=dp(14))
+        bsave.bind(on_release=lambda i: self.save_my_bio())
+        inner.add_widget(bsave)
+
+        baddr = styled_button(
+            "Скопировать мой адрес",
+            GRAY_BTN, size_hint=(1, None), height=dp(48),
+            font_size=dp(14), radius=dp(14))
+        baddr.bind(on_release=lambda i: self.copy_addr())
+        inner.add_widget(baddr)
+
+        bset = styled_button(
+            "Настройки",
+            GRAY_BTN, size_hint=(1, None), height=dp(48),
+            font_size=dp(14), radius=dp(14))
+        bset.bind(on_release=lambda i: self.open_audio_settings())
+        inner.add_widget(bset)
+
+        ver = status_label()
+        ver.halign = "center"
+        ver.text = "HEARYOU v" + VERSION
+        inner.add_widget(ver)
+
+        r.add_widget(pf)
+        pf.opacity = 0
+        Animation(opacity=1, d=0.15).start(pf)
+
+    def close_profile_screen(self, *a):
+        pf = getattr(self, "_prof_screen", None)
+        if pf is not None:
+            try:
+                self.chat_root.remove_widget(pf)
+            except Exception:
+                pass
+        self._prof_screen = None
+        self._prof_open = False
+        self._prof_av = None
+        self._prof_nat = None
+        self._prof_bio = None
+
+    def save_my_bio(self):
+        bio = getattr(self, "_prof_bio", None)
+        cfg = load_json(CONFIG_PATH, {})
+        cfg["bio"] = (bio.text or "").strip() if bio is not None else ""
+        save_json(CONFIG_PATH, cfg)
+        self.set_conn("Описание сохранено", "ok")
+
     def _pages_sync(self, *a):
         """Телефон: обе страницы на всю ширину окна."""
         r = self.chat_root
@@ -5033,12 +5191,15 @@ class DrawerMixin:
         self.conv_page.x = r.x + (0 if self._chat_page_open else w)
 
     def _pc_sync(self, *a):
-        """ПК: сайдбар слева фиксированной ширины, переписка справа."""
+        """ПК: сайдбар слева фиксированной ширины, переписка справа.
+        v3.0.0: панель можно скрыть кнопкой «≡» в шапке диалога."""
         r = self.chat_root
+        vis = getattr(self, "_sb_visible", True)
         self.drawer.width = self._sb_w
-        self.drawer.x = r.x
-        self.conv_page.width = r.width - self._sb_w
-        self.conv_page.x = r.x + self._sb_w
+        self.drawer.x = r.x if vis else r.x - self._sb_w
+        off = self._sb_w if vis else 0
+        self.conv_page.width = r.width - off
+        self.conv_page.x = r.x + off
 
     # ---------------------------------------------------------------- список
     def refresh_chat_list(self):
@@ -5151,9 +5312,11 @@ class EventsMixin:
         self.my_port = be.my_port
         self.ready_since = time.time()
         self._refresh_addr()
-        self.drawer_nat.text = be.nat_line()
-        self.drawer_nick.text = "[b]" + esc(be.my_nick or "—") + "[/b]"
         self.drawer_avatar.text = (be.my_nick or "")[:1].upper()
+        try:
+            self._drawer_av._av_col.rgba = self._my_acolor()
+        except Exception:
+            pass
         if self._auto_login:
             self.on_registered()
         else:
@@ -5178,7 +5341,6 @@ class EventsMixin:
         except Exception:
             pass
         self.drawer_avatar.text = (self.backend.my_nick or "")[:1].upper()
-        self.drawer_nick.text = "[b]" + esc(self.backend.my_nick) + "[/b]"
         self.backend.restore_sessions()
         self.refresh_chat_list()
         # v2.9.2: при старте ничего не открыто — справа завеса «выбери чат»;
@@ -5258,7 +5420,9 @@ class EventsMixin:
         # NAT + состояние ретранслятора (важно видеть, что брокер подключен)
         try:
             be = self.backend
-            self.drawer_nat.text = be.nat_line() + "\n" + be.mqtt_line()
+            pf = getattr(self, "_prof_nat", None)
+            if pf is not None:
+                pf.text = be.nat_line() + "\n" + be.mqtt_line()
         except Exception:
             pass
 
@@ -5956,7 +6120,7 @@ class ModalMixin:
         vid_cap.text = ("Видео через MQTT-реле может привести к бану брокера "
                         "— на свой риск")
         common = [broker_cap, self._broker_input, self._autolog_toggle,
-                  vid_cap, self._vidrelay_toggle]
+                  divider(), vid_cap, self._vidrelay_toggle, divider()]
 
         def _save_row():
             r = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
@@ -6267,6 +6431,10 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
         # v2.9.0: телефон — «Назад» возвращает из переписки к списку чатов
         if is_phone() and self._chat_page_open:
             self.close_chat_page()
+            return True
+        # v3.0.0: профиль закрывается «Назад» раньше модалок
+        if getattr(self, "_prof_open", False):
+            self.close_profile_screen()
             return True
         if self.modal_open:
             self.close_modal()
