@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.9"
+VERSION = "2.6.10"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4610,6 +4610,9 @@ class CallUiMixin:
                                     width=dp(1.2))
         vbox.bind(pos=self._vid_geom, size=self._vid_geom)
         self._vid_img = Image(fit_mode="contain")
+        vbox.add_widget(self._vid_img)   # v2.6.10: ИСПРАВЛЕНО. С v2.5.0
+        # картинка не добавлялась в бокс — текстура рисовалась «в пустоту»,
+        # поэтому видео было чёрным квадратом с рамкой
         self._vid_box = vbox
         self._vid_shown = False
         card.add_widget(Widget(size_hint_y=None, height=dp(6)))
