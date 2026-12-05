@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.8.0"
+VERSION = "2.8.1"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -1703,10 +1703,29 @@ class RoundButton(Button):
             self._bg_col = Color(*self.fill)
             self._bg = RoundedRectangle(pos=self.pos, size=self.size,
                                         radius=r)
+        self._hover = False
+        # v2.8.1: hover-подсветка только на ПК (на телефоне мыши нет)
+        try:
+            if not is_phone():
+                Window.bind(mouse_pos=self._on_mouse_pos)
+        except Exception:
+            pass
         self.bind(pos=lambda i, p: setattr(self._bg, "pos", p),
                   size=lambda i, s: setattr(self._bg, "size", s),
                   fill=self._apply_fill,
                   state=lambda i, s: self._apply_fill())
+
+    def _on_mouse_pos(self, win, pos):
+        if self.parent is None or self.disabled:
+            return
+        try:
+            inside = self.collide_point(*self.to_widget(pos[0], pos[1],
+                                                        relative=True))
+        except Exception:
+            return
+        if inside != self._hover:
+            self._hover = inside
+            self._apply_fill()
 
     def _apply_fill(self, *a):
         c = self.fill
@@ -1715,6 +1734,11 @@ class RoundButton(Button):
             self._bg_col.rgba = (min(1.0, c[0] * 1.12 + 0.03),
                                  min(1.0, c[1] * 1.12 + 0.03),
                                  min(1.0, c[2] * 1.12 + 0.03), c[3])
+        elif getattr(self, "_hover", False) and not self.disabled:
+            # v2.8.1: лёгкая подсветка при наведении мыши (ПК)
+            self._bg_col.rgba = (min(1.0, c[0] * 1.06 + 0.02),
+                                 min(1.0, c[1] * 1.06 + 0.02),
+                                 min(1.0, c[2] * 1.06 + 0.02), c[3])
         else:
             self._bg_col.rgba = (c[0], c[1], c[2], c[3])
 
@@ -1728,7 +1752,7 @@ def styled_button(text, color, **kw):
 
 def icon_button(text, color=ICON_BG, width=None, font=None):
     """Круглая кнопка-иконка для шапки."""
-    kw = dict(size_hint=(None, 1), width=dp(46), font_size=dp(20),
+    kw = dict(size_hint=(None, 1), width=dp(48), font_size=dp(20),
               radius=dp(15), fill=color)
     if width:
         kw["width"] = dp(width)
@@ -1737,7 +1761,7 @@ def icon_button(text, color=ICON_BG, width=None, font=None):
     return RoundButton(text=text, **kw)
 
 
-def gear_button(size=44):
+def gear_button(size=48):
     """Круглая кнопка настроек. Текст надежнее кастомных линий на Android:
     векторный рендер через Line в Pydroid 3 не отрисовывается, а «...»
     гарантированно есть в любом шрифте."""
@@ -4309,6 +4333,22 @@ class _RootFL(FloatLayout):
         return super(_RootFL, self).on_touch_move(touch)
 
 
+class LogScroll(ScrollView):
+    """v2.8.1: тап по ленте убирает клавиатуру (поведение мессенджеров),
+    при этом тап честно доходит до пузырей и кнопок ГС."""
+
+    app = None
+
+    def on_touch_down(self, touch):
+        app = self.app
+        if (app is not None
+                and not getattr(touch, "is_mouse_scrolling", False)):
+            ti = getattr(app, "msg_input", None)
+            if ti is not None and ti.focus:
+                ti.focus = False
+        return super(LogScroll, self).on_touch_down(touch)
+
+
 class ChatScreenMixin:
     def build_chat_screen(self):
         root = _RootFL(self)
@@ -4318,8 +4358,8 @@ class ChatScreenMixin:
 
         # ---- шапка (тёмная панель с тонкой нижней границей)
         header = BoxLayout(size_hint=(1, None),
-                           height=dp(56) if is_phone() else dp(62),
-                           padding=[dp(8), dp(8)], spacing=dp(8))
+                           height=dp(60) if is_phone() else dp(64),
+                           padding=[dp(8), dp(6)], spacing=dp(8))
         with header.canvas.before:
             Color(*SURFACE)
             self._hdr_bg = Rectangle(pos=header.pos, size=header.size)
@@ -4362,18 +4402,35 @@ class ChatScreenMixin:
         header.add_widget(call_btn)
         main.add_widget(header)
 
-        # ---- лента сообщений
-        scroll = ScrollView(bar_width=dp(4), do_scroll_x=False,
-                            bar_color=(1, 1, 1, 0.15))
+        # ---- лента сообщений (FloatLayout: скролл + плашка «новые»)
+        # v2.8.1: автоскролл только когда пользователь у нижнего края,
+        # иначе показываем плашку «Новые сообщения» (как в Telegram)
+        scroll = LogScroll(bar_width=dp(4), do_scroll_x=False,
+                           bar_color=(1, 1, 1, 0.15))
+        scroll.app = self
+        self.msg_scroll = scroll
+        scroll.bind(scroll_y=self._on_log_scroll)
         self.log_grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(3),
                                    padding=[dp(10), dp(10)])
         self.log_grid.bind(minimum_height=self.log_grid.setter("height"))
         scroll.add_widget(self.log_grid)
-        main.add_widget(scroll)
+        msg_area = FloatLayout()
+        msg_area.add_widget(scroll)
+        chip = styled_button("\u25bc Новые сообщения", ACCENT_BTN,
+                             size_hint=(None, None), size=(dp(200), dp(38)),
+                             font_size=dp(13), radius=dp(19))
+        chip.pos_hint = {"center_x": 0.5, "y": 0.015}
+        chip.opacity = 0
+        chip.disabled = True
+        chip.bind(on_release=lambda i: self._jump_bottom())
+        msg_area.add_widget(chip)
+        self._new_msg_chip = chip
+        self._chip_on = False
+        main.add_widget(msg_area)
 
         # ---- панель ввода
         input_row = BoxLayout(size_hint=(1, None), height=dp(62),
-                              padding=[dp(10), dp(8)], spacing=dp(8))
+                              padding=[dp(10), dp(7)], spacing=dp(8))
         with input_row.canvas.before:
             Color(*SURFACE)
             self._inp_bg = Rectangle(pos=input_row.pos, size=input_row.size)
@@ -4388,7 +4445,7 @@ class ChatScreenMixin:
                                setattr(self._inp_ln, "size", (s[0], dp(1)))))
 
         # v2.7.0: кнопка ГС — зажми и говори
-        vm_btn = icon_button("\U0001f399", GREEN_BTN, width=dp(46))
+        vm_btn = icon_button("\U0001f399", GREEN_BTN, width=dp(48))
         vm_btn.bind(on_press=lambda i: self.start_voice_rec())
         vm_btn.bind(on_release=lambda i: self.stop_voice_rec())
         self._vm_mic_btn = vm_btn
@@ -4402,7 +4459,7 @@ class ChatScreenMixin:
         self.msg_input.text = ""
         input_row.add_widget(self.msg_input)
 
-        send = icon_button("»", ACCENT_BTN, width=dp(46))
+        send = icon_button("»", ACCENT_BTN, width=dp(48))
         send.bind(on_release=lambda i: self.try_send())
         self.send_btn = send
         input_row.add_widget(send)
@@ -4425,7 +4482,7 @@ class ChatScreenMixin:
 
         # ---- поле ника/адреса пира (живёт без родителя, использует модалка)
         self.peer_input = styled_input(hint_text="ник или IP:PORT",
-                                       size_hint_y=None, height=dp(44))
+                                       size_hint_y=None, height=dp(48))
         self.peer_input.bind(on_text_validate=lambda i: self.try_connect())
 
         # ---- выдвижная панель
@@ -4435,7 +4492,7 @@ class ChatScreenMixin:
     def _on_kb_height(self, win, h):
         # софт-клавиатура появилась: below_target уже поднимает окно,
         # мы только возвращаем фокус ленты на последние сообщения
-        if h:
+        if h and self._near_bottom():
             Clock.schedule_once(self._scroll_bottom, 0.15)
 
     def _on_win_resize(self, *a):
@@ -4541,13 +4598,51 @@ class ChatViewMixin:
             except Exception:
                 grouped = False
         grid.add_widget(BubbleRow(text, mine, ts, grouped=grouped))
-        Clock.schedule_once(self._scroll_bottom, 0.05)
+        # v2.8.1: свои сообщения и «почти у нижнего края» — едем вниз,
+        # иначе не выкидываем пользователя из истории и показываем плашку
+        if mine or self._near_bottom():
+            Clock.schedule_once(self._scroll_bottom, 0.05)
+        else:
+            self._show_new_chip()
 
     def _scroll_bottom(self, dt):
+        self._hide_new_chip()
         try:
             self.log_grid.parent.scroll_y = 0.0
         except Exception:
             pass
+
+    # ------------------- v2.8.1: умный автоскролл и плашка «новые»
+    def _near_bottom(self):
+        sv = getattr(self, "msg_scroll", None)
+        try:
+            return sv is None or sv.scroll_y <= 0.08
+        except Exception:
+            return True
+
+    def _on_log_scroll(self, sv, val):
+        if val <= 0.05:
+            self._hide_new_chip()
+
+    def _show_new_chip(self):
+        chip = getattr(self, "_new_msg_chip", None)
+        if chip is None or getattr(self, "_chip_on", False):
+            return
+        self._chip_on = True
+        chip.disabled = False
+        Animation(opacity=1, d=0.15).start(chip)
+
+    def _hide_new_chip(self, *a):
+        chip = getattr(self, "_new_msg_chip", None)
+        if chip is None or not getattr(self, "_chip_on", False):
+            return
+        self._chip_on = False
+        chip.disabled = True
+        Animation(opacity=0, d=0.15).start(chip)
+
+    def _jump_bottom(self, *a):
+        self._hide_new_chip()
+        self._scroll_bottom(0)
 
     # ---------------------------------------------------------------- шапка
     def _update_header_avatar(self, sess):
@@ -4802,7 +4897,7 @@ class DrawerMixin:
         dhead.add_widget(brand)
         d.add_widget(dhead)
 
-        set_row = BoxLayout(size_hint=(1, None), height=dp(44), spacing=dp(10))
+        set_row = BoxLayout(size_hint=(1, None), height=dp(48), spacing=dp(10))
         gear = gear_button()
         gear.bind(on_release=lambda i: self.open_audio_settings())
         set_row.add_widget(gear)
@@ -4813,7 +4908,7 @@ class DrawerMixin:
 
         addr_btn = styled_button("Скопировать мой адрес",
                                  GRAY_BTN,
-                                 size_hint=(1, None), height=dp(44),
+                                 size_hint=(1, None), height=dp(48),
                                  font_size=dp(13), radius=dp(12))
         addr_btn.bind(on_release=lambda i: self.copy_addr())
         d.add_widget(addr_btn)
@@ -4918,7 +5013,7 @@ class DrawerMixin:
             inner.add_widget(badge)
 
             dots = styled_button("···", (0, 0, 0, 0),
-                                 size_hint=(None, 1), width=dp(34),
+                                 size_hint=(None, 1), width=dp(44),
                                  font_size=dp(18), radius=dp(10))
             dots.color = TXT_MUTED
             dots.bind(on_release=lambda i, k=s.key: self.open_chat_menu(k))
@@ -5162,7 +5257,7 @@ class CallUiMixin:
                              padding=[dp(18), dp(20)], spacing=dp(10))
         card_bg(card, radius=(20,))
         card.pos = ((self.chat_root.width - card.width) / 2.0,
-                    (self.chat_root.height - card.height) / 2.0)
+                    max(dp(8), (self.chat_root.height - card.height) / 2.0))
 
         av = avatar_label(nick, dp(120) if phone else dp(84))
         av.pos_hint = {"center_x": 0.5}
@@ -5657,7 +5752,8 @@ class ModalMixin:
         widgets.append(scrim)
 
         card = BoxLayout(orientation="vertical", size_hint=(None, None),
-                         width=dp(330), padding=[dp(16), dp(14)],
+                         width=min(dp(330), self.chat_root.width - dp(24)),
+                         padding=[dp(16), dp(14)],
                          spacing=dp(10))
         card_bg(card, radius=(16,))
 
@@ -5677,7 +5773,7 @@ class ModalMixin:
             total += w.height + dp(10)
         card.height = total
         card.pos = ((self.chat_root.width - card.width) / 2.0,
-                    (self.chat_root.height - card.height) / 2.0)
+                    max(dp(8), (self.chat_root.height - card.height) / 2.0))
         self.chat_root.add_widget(card)
         widgets.append(card)
 
@@ -5695,7 +5791,7 @@ class ModalMixin:
             h += w.height + dp(10)
         card.height = h
         card.pos = ((self.chat_root.width - card.width) / 2.0,
-                    (self.chat_root.height - card.height) / 2.0)
+                    max(dp(8), (self.chat_root.height - card.height) / 2.0))
 
     def close_modal(self):
         for w in self._modal_widgets:
@@ -5711,7 +5807,7 @@ class ModalMixin:
         self.modal_status = None
 
     def _modal_btn(self, text, color, cb):
-        b = styled_button(text, color, size_hint=(1, None), height=dp(44),
+        b = styled_button(text, color, size_hint=(1, None), height=dp(48),
                           font_size=dp(13))
         b.bind(on_release=cb)
         return b
@@ -6005,6 +6101,13 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
         except Exception:
             pass
         Window.bind(on_keyboard=self._on_back_key)
+        # v2.8.1: на ПК не даём сжать окно в неюзабельное состояние
+        if not is_phone():
+            try:
+                Window.minimum_width = dp(380)
+                Window.minimum_height = dp(520)
+            except Exception:
+                pass
 
         self.my_id = ""
         self.my_port = 0
@@ -6081,6 +6184,17 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
             return True
         if self.modal_open:
             self.close_modal()
+            return True
+        # v2.8.1: на телефоне выход только двойным «Назад» — случайный тап
+        # по системной кнопке не выкидывает из приложения
+        if is_phone():
+            now = time.time()
+            if now - getattr(self, "_back_ts", 0.0) < 2.5:
+                from kivy.base import stopTouchApp
+                Clock.schedule_once(lambda dt: stopTouchApp(), 0)
+                return True
+            self._back_ts = now
+            self.set_conn("Нажми «Назад» ещё раз, чтобы выйти", "warn")
             return True
         return False
 
