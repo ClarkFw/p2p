@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -6345,6 +6345,11 @@ class ModalMixin:
 class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
                  ComposeMixin, ModalMixin, CallUiMixin, EventsMixin, App):
     def build(self):
+        # v3.0.1: версия всегда видна в заголовке окна (защита от запуска старой копии)
+        try:
+            self.title = "HEARYOU v" + VERSION
+        except Exception:
+            pass
         Window.clearcolor = BG
         try:
             Window.softinput_mode = "below_target"
