@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.3"
+VERSION = "2.6.4"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -3174,6 +3174,9 @@ class CallMixin:
                       "Видео через реле выключено — включи в настройках связи",
                       "warn")
             return False
+        if str(call.get("key", "")).startswith("mqtt:"):
+            self.post(self.app.on_call_status,
+                      "Реле-видео: 5 кадров/с — на свой риск", "warn")
         th = call.get("cam_thread")
         if th is not None and th.is_alive():
             self._stop_camera()
@@ -3206,7 +3209,13 @@ class CallMixin:
 
     def _send_video(self, call, seq, jpeg, mqtt):
         if mqtt and not self._vid_relay_allowed():
-            return   # v2.6.3: реле-видео только при включённой настройке
+            d = call.setdefault("diag", {})
+            d["vid_tx_blocked"] = d.get("vid_tx_blocked", 0) + 1
+            if d["vid_tx_blocked"] == 1:
+                self.post(self.app.on_call_status,
+                          "Видео не уходит: включи «Видео через ретранслятор» "
+                          "в настройках", "warn")
+            return
         if not mqtt:
             node = self.node
             if node is not None:
@@ -3452,6 +3461,12 @@ class CallMixin:
         if not jpeg:
             return
         call["last_rx"] = time.time()
+        d = call.setdefault("diag", {})
+        d["vid_rx"] = d.get("vid_rx", 0) + 1
+        if d["vid_rx"] == 1:
+            print("[VID] первый кадр от собеседника: %d байт" % len(jpeg))
+            self.post(self.app.on_call_status,
+                      "Собеседник включил видео", "ok")
         self.post(self.app.on_video_frame, jpeg)
 
 
@@ -4681,6 +4696,7 @@ class CallUiMixin:
             self._call_close_ev = None
         self._vid_shown = False
         self._cam_ui_on = False
+        self._vid_err_shown = False
         vbox = getattr(self, "_vid_box", None)
         if vbox is not None:
             vbox.opacity = 0
@@ -4878,6 +4894,13 @@ class CallUiMixin:
             img.texture = CoreImage(io.BytesIO(jpeg), ext="jpg",
                                     nocache=True).texture
         except Exception:
+            if not getattr(self, "_vid_err_shown", False):
+                self._vid_err_shown = True
+                print("[VID] кадр получен, но не отрисовался")
+                try:
+                    self.set_conn("Кадры видео не отображаются", "warn")
+                except Exception:
+                    pass
             return
         if not self._vid_shown:
             self._vid_shown = True
