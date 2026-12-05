@@ -69,7 +69,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "3.1.1"
+VERSION = "3.1.2"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -5606,6 +5606,13 @@ class DrawerMixin:
             inner.add_widget(dots)
 
             row.add_widget(inner)
+            # v3.1.2: Kivy-Button не раскладывает дочерние виджеты (это не
+            # Layout), поэтому inner навсегда оставался 100x100 в левом
+            # нижнем углу строки: аватар вылезал за верх строки, ник и
+            # превью сжимались в нулевую ширину и переносились «столбиком»
+            # по одной букве, а «···» уезжала в середину строки.
+            inner.size = row.size
+            row.bind(size=inner.setter("size"))
             grid.add_widget(row)
 
     # ---------------------------------------------------------------- действия
