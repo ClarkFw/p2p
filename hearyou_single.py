@@ -42,7 +42,8 @@ from kivy.animation import Animation
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse, Rectangle, RoundedRectangle
+from kivy.graphics import (Color, Ellipse, Line, Rectangle,
+                           RoundedRectangle)
 from kivy.metrics import dp
 from kivy.properties import ListProperty
 from kivy.uix.anchorlayout import AnchorLayout
@@ -66,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.1"
+VERSION = "2.6.2"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
