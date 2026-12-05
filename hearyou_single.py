@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.9.2"
+VERSION = "2.9.3"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4495,7 +4495,7 @@ class ChatScreenMixin:
             pass
         Window.bind(size=self._on_win_resize)
 
-        root.add_widget(main)
+        root.add_widget(conv_wrap)  # v2.9.3 hotfix: main уже внутри conv_wrap
 
         # ---- модалка (состояние)
         self.modal_open = False
