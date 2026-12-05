@@ -52,6 +52,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.gridlayout import GridLayout
+from kivy.core.image import Image as CoreImage
 from kivy.uix.image import Image
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
@@ -68,7 +69,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "3.0.1"
+VERSION = "3.1.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -83,6 +84,7 @@ ADDR_RE = re.compile(r"^([A-Za-z0-9._-]+):(\d{1,5})$")
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.path.join(HOME, "hearyou.json")
 PEERS_PATH = os.path.join(HOME, "hearyou_peers.json")
+AVATAR_PATH = os.path.join(HOME, "hearyou_avatar.jpg")
 HISTORY_PATH = os.path.join(HOME, "hearyou_history.json")
 IDENT_DIR = os.path.join(HOME, ".hearyou_id")
 VOICE_DIR = os.path.join(HOME, "hearyou_voice")
@@ -1663,7 +1665,7 @@ def styled_input(**kw):
     kw.setdefault("background_disabled_normal", "")
     kw.setdefault("background_color", (0, 0, 0, 0))
     kw.setdefault("foreground_color", TXT)
-    kw.setdefault("cursor_color", (ACCENT[0], ACCENT[1], ACCENT[2], 1))
+    kw.setdefault("cursor_color", ACCENT_BTN)
     kw.setdefault("hint_text_color", HINT_COL)
     kw.setdefault("padding", [dp(14), dp(12)])
     kw.setdefault("write_tab", False)
@@ -1672,8 +1674,15 @@ def styled_input(**kw):
         ti._bg_col = Color(*FIELD)
         ti._bg = RoundedRectangle(pos=ti.pos, size=ti.size,
                                   radius=[dp(12)] * 4)
+        # v3.1.0: ВАЖНО. Текст рисуется прямоугольниками с текстурой БЕЗ своей
+        # Color-инструкции (в Kivy 2.3.x foreground_color в коде отрисовки не
+        # используется). Последний активный Color в canvas.before окрашивает и
+        # текстуру текста: без этого Color текст умножался на цвет поля
+        # (FIELD) и становился невидимым. Держим Color(foreground) последним.
+        ti._fg_col = Color(*ti.foreground_color)
     ti.bind(pos=lambda i, p: setattr(i._bg, "pos", p),
-            size=lambda i, s: setattr(i._bg, "size", s))
+            size=lambda i, s: setattr(i._bg, "size", s),
+            foreground_color=lambda i, c: setattr(i._fg_col, "rgba", c))
 
     def _focus(i, val):
         i._bg_col.rgba = FIELD_FOCUS if val else FIELD
@@ -1844,6 +1853,68 @@ def avatar_label(nick, d, online=None):
                size_hint=(1, 1))
     root.add_widget(lb)
     return root
+
+
+def photo_avatar(core, d, online=None):
+    """v3.1.0: круглая фото-аватарка из CoreImage (+ точка online как в avatar_label)."""
+    root = FloatLayout(size_hint=(None, None), size=(d, d))
+    tex = getattr(core, "texture", None)
+    dd = max(d * 0.26, dp(11))
+    with root.canvas:
+        _av_col = Color(*AV_COLORS[0])
+        if tex is not None:
+            circ = Ellipse(texture=tex, size=(d, d), pos=root.pos)
+        else:
+            circ = Ellipse(size=(d, d), pos=root.pos)
+        dot = None
+        if online is not None:
+            Color(*(ONLINE_DOT if online else OFFLINE_DOT))
+            dot = Ellipse(size=(dd, dd))
+    root._av_col = _av_col
+
+    def _sync(i, _v=None):
+        circ.pos = i.pos
+        if dot is not None:
+            dot.pos = (i.x + d - dd * 0.82, i.y - dd * 0.18)
+    root.bind(pos=_sync, size=_sync)
+    return root
+
+
+def _avatar_square_jpeg(path, size=256, quality=85):
+    """v3.1.0: квадратный JPEG для аватара (центр-кроп). Без PIL — сырой файл."""
+    try:
+        import PIL.Image as PILImage
+    except Exception:
+        PILImage = None
+    if PILImage is not None:
+        im = PILImage.open(path).convert("RGB")
+        w, h = im.size
+        side = min(w, h)
+        im = im.crop(((w - side) // 2, (h - side) // 2,
+                      (w + side) // 2, (h + side) // 2)).resize((size, size))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
+    if not str(path).lower().endswith((".jpg", ".jpeg")):
+        raise RuntimeError("для этого формата нужен Pillow")
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def my_prof_payload():
+    """v3.1.0: своё фото+описание для синхронизации профиля с пиром."""
+    bio = str(load_json(CONFIG_PATH, {}).get("bio") or "")[:600]
+    av = b""
+    try:
+        with open(AVATAR_PATH, "rb") as f:
+            av = f.read(200000)
+    except Exception:
+        av = b""
+    if len(av) > 120000:
+        av = b""
+    return {"h": md5(bio.encode("utf-8") + av).hexdigest(),
+            "bio": bio,
+            "av": base64.b64encode(av).decode("ascii") if av else ""}
 
 
 def card_bg(w, radius=(14,), color=CARD):
@@ -2133,6 +2204,7 @@ class NodeMixin:
             node.on_json("voice", self._cb_voice)
             node.on_json("video", self._cb_video)
             node.on_json("webrtc", self._cb_webrtc)
+            node.on_json("prof", self._cb_prof)
             node.start()
             self.my_port = node.listen_port
             self.ready = True
@@ -2239,6 +2311,7 @@ class NodeMixin:
             sess.online = True
             sess.last_mode = "p2p"
             self.post(self.app.on_peer_online, pid)
+        self._maybe_send_prof(pid)
 
     def _cb_disconnected(self, pid, reason=None):
         self.on_call_peer_gone(pid)
@@ -2280,6 +2353,7 @@ class NodeMixin:
             sess.last_mode = "p2p"
             self.post(self.app.on_peer_online, pid)
         self._helloed = True
+        self._maybe_send_prof(pid)
 
     def _cb_msg(self, pid, value):
         try:
@@ -2484,19 +2558,22 @@ class RelayMixin:
             return
         kind = str((payload or {}).get("kind") or "msg")
         # звонки и голос идут тем же E2E-каналом, что и сообщения
-        if kind in ("call", "voice", "webrtc", "video", "voice_msg"):
+        if kind in ("call", "voice", "webrtc", "video", "voice_msg", "prof"):
             self._remember_peer(f, "", "")
             self._mqtt_ensure_room(f)
             sess = self._ensure_session("mqtt:" + f, f)
             if not sess.online:
                 sess.online = True
                 sess.last_mode = "relay"
+            self._maybe_send_prof("mqtt:" + f)
             if kind == "call":
                 self._cb_call("mqtt:" + f, payload)
             elif kind == "webrtc":
                 self._cb_webrtc("mqtt:" + f, payload)
             elif kind == "video":
                 self._cb_video("mqtt:" + f, payload)
+            elif kind == "prof":
+                self._cb_prof("mqtt:" + f, payload)
             elif kind == "voice_msg":
                 self._cb_voice_msg("mqtt:" + f, payload)
             else:
@@ -2520,6 +2597,7 @@ class RelayMixin:
         if not sess.online:
             sess.online = True
             sess.last_mode = "relay"
+        self._maybe_send_prof("mqtt:" + f)
         sess.add_remote(text, ts)
         self.post(self.app.on_new_msg, sess.key, text, False, ts)
 
@@ -2578,6 +2656,70 @@ class SessionsMixin:
         e["ts"] = time.time()
         peers[nick] = e
         save_json(PEERS_PATH, peers)
+
+    # ------------------ v3.1.0: синхронизация профиля (фото + описание)
+    def _prof_nick_for(self, pid):
+        nick = self._nick_from_peers(pid)
+        if not nick and pid.startswith("mqtt:"):
+            nick = pid[5:]
+        if not nick and pid in self.sessions:
+            sn = self.sessions[pid].nick
+            if sn and not sn.startswith("id:"):
+                nick = sn
+        return nick
+
+    def _maybe_send_prof(self, key):
+        """Отправить свой профиль пиру, если он ещё не с нашей версией."""
+        try:
+            if getattr(self, "node", None) is None and not key.startswith("mqtt:"):
+                return
+            pl = my_prof_payload()
+            nick = self._prof_nick_for(key)
+            if not nick:
+                return
+            peers = load_json(PEERS_PATH, {})
+            e = peers.get(nick) or {}
+            if e.get("ph_out") == pl["h"]:
+                return
+            e["ph_out"] = pl["h"]
+            peers[nick] = e
+            save_json(PEERS_PATH, peers)
+            self.send_peer(key, "prof", pl, qos=0)
+        except Exception:
+            pass
+
+    def _cb_prof(self, pid, value):
+        """Принят профиль пира: фото + описание. Сохраняем, если изменились."""
+        try:
+            h = str((value or {}).get("h") or "")
+            bio = str((value or {}).get("bio") or "")[:600]
+            av = str((value or {}).get("av") or "")
+        except Exception:
+            return
+        if not h or not pid:
+            return
+        nick = self._prof_nick_for(pid)
+        if not nick:
+            return
+        peers = load_json(PEERS_PATH, {})
+        e = peers.get(nick) or {}
+        if e.get("ph") == h and e.get("pbio") == bio and e.get("pav") == av:
+            return
+        e["ph"] = h
+        e["pbio"] = bio
+        e["pav"] = av
+        peers[nick] = e
+        save_json(PEERS_PATH, peers)
+        self.post(self.app.on_prof_updated, pid)
+
+    def push_my_prof(self):
+        """Профиль изменился — сразу выслать всем подключённым пирам."""
+        try:
+            for k, s in list(self.sessions.items()):
+                if getattr(s, "online", False):
+                    self._maybe_send_prof(k)
+        except Exception:
+            pass
 
     def _ensure_session(self, key, nick=None):
         sess = self.sessions.get(key)
@@ -5045,6 +5187,166 @@ class DrawerMixin:
                 w._av_col.rgba = AV_COLORS[int(idx)]
             except Exception:
                 pass
+        try:
+            self.backend.push_my_prof()
+        except Exception:
+            pass
+
+    # ------------------ v3.1.0: фото-аватар (выбор файла, применение, кэш)
+    def _load_my_avatar(self):
+        self._my_avatar = None
+        try:
+            cfg = load_json(CONFIG_PATH, {})
+            if cfg.get("avatar_photo") and os.path.isfile(AVATAR_PATH):
+                self._my_avatar = CoreImage(AVATAR_PATH)
+        except Exception:
+            self._my_avatar = None
+
+    def _swap_av_widget(self, old, new):
+        if old is None or new is None:
+            return
+        p = old.parent
+        if p is None:
+            return
+        ph = old.pos_hint
+        p.remove_widget(old)
+        if ph:
+            new.pos_hint = dict(ph)
+        p.add_widget(new)
+
+    def _apply_my_avatar_widgets(self):
+        core = getattr(self, "_my_avatar", None)
+        prof = getattr(self, "_prof_av", None)
+        if prof is not None:
+            if core is not None:
+                new = photo_avatar(core, dp(92))
+            else:
+                new = avatar_label(self.backend.my_nick or "", dp(92))
+                try:
+                    new._av_col.rgba = self._my_acolor()
+                except Exception:
+                    pass
+
+            def _tap(w, touch):
+                if w.collide_point(*touch.pos):
+                    self._open_avatar_picker()
+                    return True
+                return False
+            new.bind(on_touch_down=_tap)
+            self._swap_av_widget(prof, new)
+            self._prof_av = new
+        dav = getattr(self, "_drawer_av", None)
+        if dav is not None:
+            if core is not None:
+                new = photo_avatar(core, dp(48))
+            else:
+                new = avatar_label(self.backend.my_nick or "", dp(48))
+                try:
+                    new._av_col.rgba = self._my_acolor()
+                except Exception:
+                    pass
+
+            def _tap2(w, touch):
+                if w.collide_point(*touch.pos):
+                    self.open_profile_screen()
+                    return True
+                return False
+            new.bind(on_touch_down=_tap2)
+            self._swap_av_widget(dav, new)
+            self._drawer_av = new
+
+    def _open_avatar_picker(self):
+        """Выбор файла фото (ПК: домашняя папка/Pictures; Android: DCIM и т.п.)."""
+        if self.modal_open:
+            return
+        start = os.path.expanduser("~")
+        for cand in (os.path.expanduser("~/Pictures"),
+                     "/storage/emulated/0/DCIM/Camera",
+                     "/storage/emulated/0/Pictures",
+                     "/storage/emulated/0/Download",
+                     "/storage/emulated/0",
+                     os.path.expanduser("~/DCIM")):
+            if cand and os.path.isdir(cand):
+                start = cand
+                break
+        try:
+            from kivy.uix.filechooser import FileChooserListView
+        except Exception:
+            self.set_conn("Не удалось открыть выбор файлов", "bad")
+            return
+        fc = FileChooserListView(path=start, size_hint=(1, None),
+                                 height=dp(300),
+                                 filters=["*.jpg", "*.jpeg", "*.png",
+                                          "*.webp", "*.bmp"])
+        row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+        row.add_widget(self._modal_btn("Выбрать", ACCENT_BTN,
+                                       lambda i: self._pick_avatar_file(fc)))
+        row.add_widget(self._modal_btn("Закрыть", GRAY_BTN,
+                                       lambda i: self.close_modal()))
+        self._show_modal("Установить фото", [fc, row])
+
+    def _pick_avatar_file(self, fc):
+        sel = list(getattr(fc, "selection", []) or [])
+        if not sel:
+            self.set_conn("Файл не выбран", "warn")
+            return
+        self._set_avatar_photo(sel[0])
+
+    def _set_avatar_photo(self, path):
+        try:
+            data = _avatar_square_jpeg(path)
+            with open(AVATAR_PATH, "wb") as f:
+                f.write(data)
+            cfg = load_json(CONFIG_PATH, {})
+            cfg["avatar_photo"] = True
+            save_json(CONFIG_PATH, cfg)
+            self._my_avatar = CoreImage(AVATAR_PATH)
+            self.close_modal()
+            self._apply_my_avatar_widgets()
+            self.set_conn("Фото установлено", "ok")
+            try:
+                self.backend.push_my_prof()
+            except Exception:
+                pass
+        except Exception:
+            traceback.print_exc()
+            self.set_conn("Не удалось открыть фото", "bad")
+
+    def _clear_avatar_photo(self):
+        try:
+            if os.path.isfile(AVATAR_PATH):
+                os.remove(AVATAR_PATH)
+            cfg = load_json(CONFIG_PATH, {})
+            cfg["avatar_photo"] = False
+            save_json(CONFIG_PATH, cfg)
+            self._my_avatar = None
+            self._apply_my_avatar_widgets()
+            self.set_conn("Фото убрано", "ok")
+            try:
+                self.backend.push_my_prof()
+            except Exception:
+                pass
+        except Exception:
+            self.set_conn("Не удалось убрать фото", "bad")
+
+    def peer_photo(self, nick):
+        """v3.1.0: фото пира из кэша (CoreImage или None)."""
+        cache = getattr(self, "_peer_photo_cache", None)
+        if cache is None:
+            cache = {}
+            self._peer_photo_cache = cache
+        if nick in cache:
+            return cache[nick]
+        e = load_json(PEERS_PATH, {}).get(nick) or {}
+        b64 = str(e.get("pav") or "")
+        if not b64:
+            return None
+        try:
+            core = CoreImage(io.BytesIO(base64.b64decode(b64)), ext="jpg")
+        except Exception:
+            core = None
+        cache[nick] = core
+        return core
 
     def open_profile_screen(self):
         """v3.0.0: профиль на весь экран — аватар, описание, адрес, настройки."""
@@ -5085,16 +5387,27 @@ class DrawerMixin:
         pf.add_widget(sc)
 
         card = BoxLayout(orientation="vertical", size_hint=(None, None),
-                         size=(dp(320), dp(230)), spacing=dp(10),
+                         size=(dp(320), dp(282)), spacing=dp(10),
                          padding=[dp(14), dp(12)],
                          pos_hint={"center_x": 0.5})
         card_bg(card, radius=(16,))
-        av = avatar_label(be.my_nick or "", dp(92))
-        try:
-            av._av_col.rgba = self._my_acolor()
-        except Exception:
-            pass
+        core = getattr(self, "_my_avatar", None)
+        if core is not None:
+            av = photo_avatar(core, dp(92))
+        else:
+            av = avatar_label(be.my_nick or "", dp(92))
+            try:
+                av._av_col.rgba = self._my_acolor()
+            except Exception:
+                pass
         self._prof_av = av
+
+        def _tap_av(w, touch):
+            if w.collide_point(*touch.pos):
+                self._open_avatar_picker()
+                return True
+            return False
+        av.bind(on_touch_down=_tap_av)
         avh = AnchorLayout(size_hint=(1, None), height=dp(96))
         avh.add_widget(av)
         card.add_widget(avh)
@@ -5114,6 +5427,18 @@ class DrawerMixin:
             dot.bind(on_release=lambda i, _i=idx: self._pick_acolor(_i))
             crow.add_widget(dot)
         card.add_widget(crow)
+        prow = BoxLayout(size_hint=(1, None), height=dp(40), spacing=dp(8))
+        pset = styled_button("Установить фото", ACCENT_BTN,
+                             size_hint=(1, None), height=dp(40),
+                             font_size=dp(12), radius=dp(12))
+        pset.bind(on_release=lambda i: self._open_avatar_picker())
+        prow.add_widget(pset)
+        pdel = styled_button("Убрать фото", GRAY_BTN,
+                             size_hint=(1, None), height=dp(40),
+                             font_size=dp(12), radius=dp(12))
+        pdel.bind(on_release=lambda i: self._clear_avatar_photo())
+        prow.add_widget(pdel)
+        card.add_widget(prow)
         inner.add_widget(card)
 
         self._prof_nat = status_label()
@@ -5181,6 +5506,10 @@ class DrawerMixin:
         cfg["bio"] = (bio.text or "").strip() if bio is not None else ""
         save_json(CONFIG_PATH, cfg)
         self.set_conn("Описание сохранено", "ok")
+        try:
+            self.backend.push_my_prof()
+        except Exception:
+            pass
 
     def _pages_sync(self, *a):
         """Телефон: обе страницы на всю ширину окна."""
@@ -5222,7 +5551,11 @@ class DrawerMixin:
                                 radius=dp(14))
             row.bind(on_release=lambda i, k=s.key: self.switch_chat(k))
             inner = BoxLayout(padding=[dp(10), dp(8)], spacing=dp(10))
-            av = avatar_label(s.nick, dp(44), online=s.online)
+            pphoto = self.peer_photo(s.nick)
+            if pphoto is not None:
+                av = photo_avatar(pphoto, dp(44), online=s.online)
+            else:
+                av = avatar_label(s.nick, dp(44), online=s.online)
             av.pos_hint = {"center_y": 0.5}
             inner.add_widget(av)
 
@@ -5414,6 +5747,23 @@ class EventsMixin:
             self.update_title()
             self.update_send_btn()
             self.set_conn("Пир отключился", "bad")
+
+    def on_prof_updated(self, key):
+        """v3.1.0: у пира изменились фото/описание."""
+        try:
+            cache = getattr(self, "_peer_photo_cache", None)
+            sess = self.backend.sessions.get(key)
+            if cache is not None and sess is not None:
+                cache.pop(sess.nick, None)
+        except Exception:
+            pass
+        self.refresh_chat_list()
+        try:
+            sess = self.backend.sessions.get(key)
+            if sess is not None:
+                self.set_conn("Профиль обновлён: " + (sess.nick or ""), "ok")
+        except Exception:
+            pass
 
     def _net_tick(self, dt):
         # раз в 2 сек обновляем статус сети в боковой панели:
@@ -6308,6 +6658,8 @@ class ModalMixin:
             peers = load_json(PEERS_PATH, {})
             e = peers.get(nick) or {}
             addr = str(e.get("addr") or "")
+        pbio = str((load_json(PEERS_PATH, {}).get(nick)
+                    or {}).get("pbio") or "")
 
         info = status_label()
         info.text = ("[b]Ник:[/b] " + esc(nick)
@@ -6321,8 +6673,20 @@ class ModalMixin:
                                        lambda i: self._copy_peer_addr(addr)))
         row.add_widget(self._modal_btn("Закрыть", GRAY_BTN,
                                        lambda i: self.close_modal()))
+        rows = []
+        pcore = self.peer_photo(nick)
+        if pcore is not None:
+            avh = AnchorLayout(size_hint=(1, None), height=dp(56))
+            avh.add_widget(photo_avatar(pcore, dp(52)))
+            rows.append(avh)
+        rows.append(info)
+        if pbio:
+            bcap = status_label()
+            bcap.text = "[b]О себе:[/b]\n" + esc(pbio)
+            rows.append(bcap)
+        rows.append(row)
         self.close_modal()
-        self._show_modal("Профиль", [info, row])
+        self._show_modal("Профиль", rows)
 
     def _copy_peer_addr(self, addr):
         from kivy.core.clipboard import Clipboard
@@ -6364,6 +6728,11 @@ class HearyouApp(RegScreenMixin, ChatScreenMixin, DrawerMixin, ChatViewMixin,
             except Exception:
                 pass
 
+        # v3.1.0: своё фото-аватар из кэша
+        try:
+            self._load_my_avatar()
+        except Exception:
+            self._my_avatar = None
         self.my_id = ""
         self.my_port = 0
         self.my_addr = ""
