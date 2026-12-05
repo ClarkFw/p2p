@@ -69,7 +69,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -1848,9 +1848,11 @@ def avatar_label(nick, d, online=None):
             dot.pos = (i.x + d - dd * 0.82, i.y - dd * 0.18)
     root.bind(pos=_sync, size=_sync)
 
+    # v3.1.1: pos_hint обязателен — без него метка остаётся в (0,0) ОКНА,
+    # а не внутри кружка (FloatLayout двигает детей только по pos_hint).
     lb = Label(text=(nick or "")[:1].upper(), bold=True,
                color=(1, 1, 1, 1), font_size=int(d * 0.42),
-               size_hint=(1, 1))
+               size_hint=(1, 1), pos_hint={"x": 0, "y": 0})
     root.add_widget(lb)
     return root
 
@@ -4515,7 +4517,10 @@ class ChatScreenMixin:
         # v2.9.2: обёртка — настоящая переписка + завеса «выбери чат»
         conv_wrap = FloatLayout(size_hint=(None, 1))
         self.conv_page = conv_wrap
-        main = BoxLayout(orientation="vertical")
+        # v3.1.1: БАГ-ФИКС. FloatLayout позиционирует детей ТОЛЬКО по pos_hint;
+        # без {"x": 0, "y": 0} main оставался в (0,0) ОКНА, пока conv_wrap
+        # уезжал на x=280 — весь диалог рендерился под сайндбаром.
+        main = BoxLayout(orientation="vertical", pos_hint={"x": 0, "y": 0})
         conv_wrap.add_widget(main)
         if phone:
             conv_wrap.pos = (Window.width, 0)
@@ -4556,10 +4561,9 @@ class ChatScreenMixin:
                            spacing=dp(1))
         self.chat_title = Label(markup=True, halign="left", valign="middle",
                                 text="[b]HEARYOU[/b]", color=TXT,
-                                font_size=dp(17), size_hint=(1, None),
-                                height=dp(24))
-        self.chat_title.bind(width=lambda i, w: setattr(
-            i, "text_size", (w, None)))
+                                font_size=dp(17), size_hint=(1, 1))
+        # v3.1.1: text_size=(w, h) — valign центрирует заголовок по высоте шапки
+        self.chat_title.bind(size=lambda i, s: setattr(i, "text_size", s))
         self.conn_label = status_label()
         self.conn_label.text = "Подключение…"
         tblock.add_widget(self.chat_title)
@@ -4580,8 +4584,11 @@ class ChatScreenMixin:
         # ---- лента сообщений (FloatLayout: скролл + плашка «новые»)
         # v2.8.1: автоскролл только когда пользователь у нижнего края,
         # иначе показываем плашку «Новые сообщения» (как в Telegram)
+        # v3.1.1: pos_hint — иначе scroll остаётся в (0,0) окна при переносе
+        # msg_area (лента уезжала вниз под панель ввода).
         scroll = LogScroll(bar_width=dp(4), do_scroll_x=False,
-                           bar_color=(1, 1, 1, 0.15))
+                           bar_color=(1, 1, 1, 0.15),
+                           pos_hint={"x": 0, "y": 0})
         scroll.app = self
         self.msg_scroll = scroll
         scroll.bind(scroll_y=self._on_log_scroll)
@@ -4661,7 +4668,8 @@ class ChatScreenMixin:
         self.peer_input.bind(on_text_validate=lambda i: self.try_connect())
 
         # ---- v2.9.2: завеса «выбери чат» — видна, пока нет выбранного чата
-        veil = _CoverVL(orientation="vertical")
+        veil = _CoverVL(orientation="vertical",
+                        pos_hint={"x": 0, "y": 0})
         with veil.canvas:
             Color(*BG)
             veil._bg = Rectangle(pos=veil.pos, size=veil.size)
@@ -4676,6 +4684,9 @@ class ChatScreenMixin:
             ("Выбери чат слева или создай новый\n"
              "кнопкой «+ Новый чат»") if not phone
             else "Выбери чат в списке или создай новый\nкнопкой «+»")
+        # v3.1.1: иначе блок «аватар + подсказка» прибивался к низу vbox
+        vlb.size_hint_y = 1
+        vlb.bind(size=lambda i, s: setattr(i, "text_size", s))
         vbox.add_widget(vav)
         vbox.add_widget(vlb)
         vcenter.add_widget(vbox)
@@ -4731,6 +4742,9 @@ class ChatViewMixin:
         top.add_widget(avatar_label("HY", dp(76)))
         box.add_widget(top)
         lb = hint_label(text)
+        # v3.1.1: подпись занимает остаток высоты и центрируется
+        lb.size_hint_y = 1
+        lb.bind(size=lambda i, s: setattr(i, "text_size", s))
         box.add_widget(lb)
         return box
 
@@ -5556,22 +5570,24 @@ class DrawerMixin:
                 av = photo_avatar(pphoto, dp(44), online=s.online)
             else:
                 av = avatar_label(s.nick, dp(44), online=s.online)
-            av.pos_hint = {"center_y": 0.5}
-            inner.add_widget(av)
+            # v3.1.1: аватар строго по центру строки — AnchorLayout не
+            # зависит от выравнивания size_hint_y=None-детей в BoxLayout.
+            avh = AnchorLayout(size_hint=(None, 1), width=dp(44))
+            avh.add_widget(av)
+            inner.add_widget(avh)
 
             mid = BoxLayout(orientation="vertical", size_hint=(1, 1),
                             spacing=dp(2))
+            # v3.1.1: метки заполняют mid, text_size=(w, h) центрирует текст
             nl = Label(markup=True, text="[b]" + esc(s.nick) + "[/b]",
                        color=TXT, font_size=dp(15),
-                       halign="left", valign="middle", size_hint_y=None,
-                       height=dp(20))
-            nl.bind(width=lambda i, w_: setattr(i, "text_size", (w_, None)))
+                       halign="left", valign="middle")
+            nl.bind(size=lambda i, s: setattr(i, "text_size", s))
             pl = Label(markup=True,
                        text="[color=" + MUTED + "]" + esc(s.preview())
                        + "[/color]",
-                       font_size=dp(12), halign="left", valign="middle",
-                       size_hint_y=None, height=dp(16))
-            pl.bind(width=lambda i, w_: setattr(i, "text_size", (w_, None)))
+                       font_size=dp(12), halign="left", valign="middle")
+            pl.bind(size=lambda i, s: setattr(i, "text_size", s))
             mid.add_widget(nl)
             mid.add_widget(pl)
             inner.add_widget(mid)
