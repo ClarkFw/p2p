@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.7"
+VERSION = "2.6.8"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4926,32 +4926,52 @@ class CallUiMixin:
         img = getattr(self, "_vid_img", None)
         if img is None:
             return
-        tex = None
+        # v2.6.8: два пути отрисовки. На Android первым идёт прямой
+        # PIL -> rgba-текстура OpenGL: CoreImage/img_pil на Pydroid умеет
+        # отдавать текстуру, которая рисуется чёрной. На ПК — наоборот.
         try:
-            from kivy.core.image import Image as CoreImage
-            tex = CoreImage(io.BytesIO(jpeg), ext="jpg",
-                            nocache=True).texture
-        except Exception as e:
-            # v2.6.5: запасной путь — PIL-декод + сырая rgba-текстура OpenGL
-            # (на Pydroid image-провайдер SDL2 иногда не берёт JPEG из памяти)
+            from kivy.utils import platform as _plat
+            _android = (_plat == "android")
+        except Exception:
+            _android = False
+        order = (["pil", "ci"] if _android else ["ci", "pil"])
+        tex = None
+        err1 = err2 = None
+        used = "?"
+        for which in order:
             try:
-                from kivy.graphics.texture import Texture
-                import PIL.Image as _PIL
-                im = _PIL.open(io.BytesIO(jpeg))
-                im = im.convert("RGBA").transpose(_PIL.FLIP_TOP_BOTTOM)
-                tex = Texture.create(size=im.size, colorfmt="rgba")
-                tex.blit_buffer(im.tobytes(), colorfmt="rgba",
-                                bufferfmt="ubyte")
-            except Exception as e2:
-                if not getattr(self, "_vid_err_shown", False):
-                    self._vid_err_shown = True
-                    print("[VID] кадр получен, но не отрисовался: "
-                          "%r / %r" % (e, e2))
-                    try:
-                        self.set_conn("Кадры видео не отображаются", "warn")
-                    except Exception:
-                        pass
-                return
+                if which == "ci":
+                    from kivy.core.image import Image as CoreImage
+                    tex = CoreImage(io.BytesIO(jpeg), ext="jpg",
+                                    nocache=True).texture
+                else:
+                    from kivy.graphics.texture import Texture
+                    import PIL.Image as _PIL
+                    im = _PIL.open(io.BytesIO(jpeg))
+                    im = im.convert("RGBA").transpose(_PIL.FLIP_TOP_BOTTOM)
+                    tex = Texture.create(size=im.size, colorfmt="rgba")
+                    tex.blit_buffer(im.tobytes(), colorfmt="rgba",
+                                    bufferfmt="ubyte")
+                used = which
+                break
+            except Exception as e:
+                if order[0] == which:
+                    err1 = e
+                else:
+                    err2 = e
+        if tex is None:
+            if not getattr(self, "_vid_err_shown", False):
+                self._vid_err_shown = True
+                print("[VID] кадр получен, но не отрисовался: "
+                      "%r / %r" % (err1, err2))
+                try:
+                    self.set_conn("Кадры видео не отображаются", "warn")
+                except Exception:
+                    pass
+            return
+        if not getattr(self, "_vid_dec_logged", False):
+            self._vid_dec_logged = True
+            print("[VID] декодер: %s" % used)
         img.texture = tex
         img.canvas.ask_update()   # v2.6.7: явная перерисовка
         if not self._vid_shown:
