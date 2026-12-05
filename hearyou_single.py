@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 import traceback
+import wave
 import zlib
 
 from kivy.animation import Animation
@@ -67,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.10"
+VERSION = "2.7.0"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -84,6 +85,14 @@ CONFIG_PATH = os.path.join(HOME, "hearyou.json")
 PEERS_PATH = os.path.join(HOME, "hearyou_peers.json")
 HISTORY_PATH = os.path.join(HOME, "hearyou_history.json")
 IDENT_DIR = os.path.join(HOME, ".hearyou_id")
+VOICE_DIR = os.path.join(HOME, "hearyou_voice")
+
+# v2.7.0: голосовые сообщения (ГС)
+VM_PREFIX = "\U0001f399"       # эмодзи-маркер ГС в истории
+VM_RATE = 8000                 # ГС храним/шлём как 8 кГц моно int16
+VM_MAX_SEC = 60.0              # максимум записи, сек
+VM_MIN_SEC = 0.7               # короче — выбрасываем
+VM_RELAY_LIMIT = 900000        # предел base64-размера для реле
 
 ACCENT = (0.20, 0.56, 0.93, 1.0)
 OK = "#4dd07a"
@@ -667,6 +676,192 @@ def soft_clip(pcm_bytes):
             v = -0.7 + (v + 0.7) * 0.3
         out.append(int(v * 32768.0))
     return struct.pack("<%dh" % n, *out)
+
+
+# --------------------------------- v2.7.0: голосовые сообщения (ГС)
+
+def vm_marker(dur):
+    """Текст-маркер ГС в истории: '🎙 0:07'."""
+    try:
+        d = int(round(float(dur)))
+    except Exception:
+        d = 0
+    return VM_PREFIX + " %d:%02d" % (d // 60, d % 60)
+
+
+def vm_path(ts):
+    """Файл ГС на диске: ~/hearyou_voice/<ts_мс>.wav."""
+    return os.path.join(VOICE_DIR, "%d.wav" % int(round(float(ts) * 1000.0)))
+
+
+def vm_save_wav(pcm, ts):
+    """Сохраняем 8 кГц моно int16 в wav, чтобы ГС играл после перезапуска."""
+    path = vm_path(ts)
+    try:
+        os.makedirs(VOICE_DIR, exist_ok=True)
+        w = wave.open(path, "wb")
+        try:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(VM_RATE)
+            w.writeframes(pcm)
+        finally:
+            w.close()
+    except Exception:
+        return ""
+    return path
+
+
+def vm_record_worker(st):
+    """Запись ГС с микрофона в st["pcm"] (8 кГц моно int16).
+
+    st["stop"] = True — сигнал остановки. ПК: sounddevice InputStream;
+    Android: pyjnius AudioRecord (16 кГц, при отказе 8 кГц) — как в звонке.
+    """
+    pcm = bytearray()
+    t0 = time.time()
+    try:
+        import sounddevice as sd
+    except Exception:
+        sd = None
+    if sd is not None:
+        q = collections.deque()
+
+        def _cb(indata, frames, t, status):
+            q.append(bytes(indata))
+
+        try:
+            stream = sd.InputStream(samplerate=RATE, channels=1,
+                                    dtype="int16", blocksize=RATE // 10,
+                                    callback=_cb)
+            stream.start()
+        except Exception as e:
+            st["err"] = "ПК: микрофон не открылся: " + str(e)[:100]
+            st["pcm"] = b""
+            st["dur"] = time.time() - t0
+            return
+        while not st["stop"] and time.time() - t0 < VM_MAX_SEC:
+            try:
+                raw = q.popleft()
+            except IndexError:
+                time.sleep(0.01)
+                continue
+            pcm += _down2(raw)
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:
+            pass
+    else:
+        # Android (Pydroid/Termux): AudioRecord через pyjnius
+        try:
+            autoclass, jarray = _jni()
+            jb = _JavaBytes(autoclass, jarray)
+            AudioRecord = autoclass("android.media.AudioRecord")
+            AudioFormat = autoclass("android.media.AudioFormat")
+            try:
+                AudioSource = autoclass(
+                    "android.media.MediaRecorder$AudioSource")
+                mic_src = AudioSource.VOICE_COMMUNICATION
+            except Exception:
+                mic_src = 7
+            ch = AudioFormat.CHANNEL_IN_MONO
+            fmt = AudioFormat.ENCODING_PCM_16BIT
+            rate = RATE
+            minb = 0
+            for r in (RATE, RATE // 2):
+                try:
+                    minb = AudioRecord.getMinBufferSize(r, ch, fmt)
+                except Exception:
+                    minb = 0
+                if minb > 0:
+                    rate = r
+                    break
+            if minb <= 0:
+                raise AudioError("minBufferSize <= 0")
+            rec = AudioRecord(mic_src, rate, ch, fmt, max(minb, FRAME * 4))
+            if rec.getState() != 1:
+                raise AudioError(
+                    "AudioRecord не инициализирован (нет разрешения?)")
+            rec.startRecording()
+            n = FRAME if rate == RATE else FRAME // 2
+            buf = jb.make(n)
+            while not st["stop"] and time.time() - t0 < VM_MAX_SEC:
+                try:
+                    got = rec.read(buf, 0, n, 0)
+                except Exception:
+                    time.sleep(0.02)
+                    continue
+                if got <= 0:
+                    time.sleep(0.01)
+                    continue
+                raw = jb.captured(buf, got)
+                if rate == RATE:
+                    raw = _down2(raw)
+                pcm += raw
+            try:
+                rec.stop()
+                rec.release()
+            except Exception:
+                pass
+        except Exception as e:
+            st["err"] = "Микрофон недоступен: " + str(e)[:100]
+    st["pcm"] = bytes(pcm)
+    st["dur"] = time.time() - t0
+
+
+def vm_play_worker(st):
+    """Проигрывание wav-файла ГС в отдельном потоке. st["stop"] — прервать."""
+    path = st["path"]
+    try:
+        w = wave.open(path, "rb")
+        try:
+            rate = w.getframerate()
+            frames = w.readframes(w.getnframes())
+        finally:
+            w.close()
+    except Exception as e:
+        st["err"] = "Не удалось открыть ГС: " + str(e)[:80]
+        return
+    try:
+        import sounddevice as sd
+    except Exception:
+        sd = None
+    if sd is not None:
+        try:
+            stream = sd.OutputStream(samplerate=rate, channels=1,
+                                     dtype="int16", blocksize=rate // 10)
+            stream.start()
+            off = 0
+            step = rate // 10 * 2
+            while off < len(frames) and not st["stop"]:
+                stream.write(frames[off:off + step])
+                off += step
+            stream.stop()
+            stream.close()
+        except Exception as e:
+            st["err"] = "Ошибка вывода звука: " + str(e)[:80]
+        return
+    # Android: AudioTrack (STREAM_MUSIC) — как выход звонка
+    try:
+        autoclass, jarray = _jni()
+        jb = _JavaBytes(autoclass, jarray)
+        AudioTrack = autoclass("android.media.AudioTrack")
+        AudioFormat = autoclass("android.media.AudioFormat")
+        ch = AudioFormat.CHANNEL_OUT_MONO
+        fmt = AudioFormat.ENCODING_PCM_16BIT
+        minb = AudioTrack.getMinBufferSize(rate, ch, fmt)
+        track = AudioTrack(3, rate, ch, fmt, max(minb, FRAME * 4), 1)
+        track.play()
+        off = 0
+        while off < len(frames) and not st["stop"]:
+            chunk = frames[off:off + FRAME]
+            track.write(jb.playable(chunk), 0, len(chunk))
+            off += FRAME
+        track.stop()
+        track.release()
+    except Exception as e:
+        st["err"] = "Ошибка вывода звука: " + str(e)[:80]
 
 
 # ------------------------------------------------- v2.0.0: HY-DTX / HY-FEC
@@ -1601,6 +1796,9 @@ class BubbleRow(BoxLayout):
             orientation="vertical", size_hint_y=None,
             padding=[dp(10), 0 if grouped else dp(2)], **kw)
         self.mine = mine
+        self.voice_ts = (float(ts)
+                         if ts and str(text or "").startswith(VM_PREFIX)
+                         else None)
         body = esc(clean_text(text or ""))
         when = ""
         if ts:
@@ -1662,6 +1860,19 @@ class BubbleRow(BoxLayout):
     def _rewrap(self, *a):
         self._lb.text_size = (None, None)
 
+    def on_touch_down(self, touch):
+        # v2.7.0: тап по пузырю ГС — воспроизведение
+        if (self.voice_ts is not None
+                and self.bubble.collide_point(*touch.pos)):
+            try:
+                app = App.get_running_app()
+                if app is not None:
+                    app.play_voice_msg(self.voice_ts)
+                    return True
+            except Exception:
+                pass
+        return super(BubbleRow, self).on_touch_down(touch)
+
 # ----------------------------------------------------------------------
 # СЕТЬ: очередь событий
 # ----------------------------------------------------------------------
@@ -1722,6 +1933,7 @@ class NodeMixin:
             node.on_dial_failed(self._cb_dial_failed)
             node.on_json("hello", self._cb_hello)
             node.on_json("msg", self._cb_msg)
+            node.on_json("voice_msg", self._cb_voice_msg)
             node.on_json("call", self._cb_call)
             node.on_json("voice", self._cb_voice)
             node.on_json("video", self._cb_video)
@@ -1894,6 +2106,42 @@ class NodeMixin:
         sess.add_remote(text, ts)
         self.post(self.app.on_new_msg, sess.key, text, False, ts)
 
+    def _cb_voice_msg(self, pid, value):
+        """v2.7.0: приём голосового сообщения."""
+        try:
+            mid = str((value or {}).get("id") or "")
+            ts = float((value or {}).get("ts") or time.time())
+            dur = float((value or {}).get("dur") or 0.0)
+        except Exception:
+            return
+        now = time.time()
+        if mid:
+            if mid in self._seen_ids and now - self._seen_ids[mid] < DEDUPE_SEC:
+                return
+            self._seen_ids[mid] = now
+            if len(self._seen_ids) > 2000:
+                self._seen_ids = {}
+        try:
+            pcm = base64.b64decode(str((value or {}).get("b") or ""))
+        except Exception:
+            return
+        if not pcm:
+            return
+        if (value or {}).get("z") == 1:
+            try:
+                pcm = zlib.decompress(pcm)
+            except Exception:
+                pass
+        if not pcm:
+            return
+        sess = self._ensure_session(pid, self._nick_from_peers(pid))
+        vm_save_wav(pcm, ts)
+        if dur <= 0:
+            dur = len(pcm) / float(VM_RATE)
+        marker = vm_marker(dur)
+        sess.add_remote(marker, ts)
+        self.post(self.app.on_new_msg, sess.key, marker, False, ts)
+
 # ----------------------------------------------------------------------
 # СЕТЬ: ретранслятор
 # ----------------------------------------------------------------------
@@ -2041,7 +2289,7 @@ class RelayMixin:
             return
         kind = str((payload or {}).get("kind") or "msg")
         # звонки и голос идут тем же E2E-каналом, что и сообщения
-        if kind in ("call", "voice", "webrtc", "video"):
+        if kind in ("call", "voice", "webrtc", "video", "voice_msg"):
             self._remember_peer(f, "", "")
             self._mqtt_ensure_room(f)
             sess = self._ensure_session("mqtt:" + f, f)
@@ -2054,6 +2302,8 @@ class RelayMixin:
                 self._cb_webrtc("mqtt:" + f, payload)
             elif kind == "video":
                 self._cb_video("mqtt:" + f, payload)
+            elif kind == "voice_msg":
+                self._cb_voice_msg("mqtt:" + f, payload)
             else:
                 self._cb_voice("mqtt:" + f, payload)
             return
@@ -2342,6 +2592,52 @@ class MessagingMixin:
         if sent:
             sess.add_local(text, True, ts=payload["ts"])
             self.post(self.app.on_new_msg, key, text, True, payload["ts"])
+
+    def send_voice_msg(self, key, pcm, dur):
+        """v2.7.0: отправка голосового сообщения (8 кГц моно int16)."""
+        sess = self.sessions.get(key)
+        if sess is None:
+            return False
+        if not sess.online:
+            self.post(self.app.set_conn,
+                      "Собеседник не подключён — ГС не отправить", "warn")
+            return False
+        if not pcm:
+            return False
+        ts = time.time()
+        b64 = base64.b64encode(zlib.compress(pcm, 6)).decode("ascii")
+        if key.startswith("mqtt:") and len(b64) > VM_RELAY_LIMIT:
+            self.post(self.app.set_conn,
+                      "ГС слишком длинное для реле — сократи запись", "warn")
+            return False
+        payload = {"id": os.urandom(8).hex(), "ts": ts,
+                   "dur": round(float(dur), 1), "rate": VM_RATE,
+                   "z": 1, "b": b64}
+        marker = vm_marker(dur)
+        sent = False
+        if self.node is not None and not key.startswith("mqtt:"):
+            try:
+                self.node.send_json(key, "voice_msg", payload)
+                sent = True
+                sess.last_mode = "p2p"
+                self.last_send_mode = "p2p"
+            except Exception:
+                sent = False
+        if not sent and key.startswith("mqtt:"):
+            try:
+                self.send_peer(key, "voice_msg", payload, qos=1)
+                sent = True
+                sess.last_mode = "relay"
+                self.last_send_mode = "relay"
+            except Exception:
+                self.post(self.app.set_conn,
+                          "Нет связи с ретранслятором", "bad")
+                return False
+        if sent:
+            vm_save_wav(pcm, ts)
+            sess.add_local(marker, True, ts=ts)
+            self.post(self.app.on_new_msg, key, marker, True, ts)
+        return sent
 
     def delete_session(self, key):
         sess = self.sessions.pop(key, None)
@@ -3923,6 +4219,13 @@ class ChatScreenMixin:
             size=lambda i, s: (setattr(self._inp_bg, "size", s),
                                setattr(self._inp_ln, "size", (s[0], dp(1)))))
 
+        # v2.7.0: кнопка ГС — зажми и говори
+        vm_btn = icon_button("\U0001f399", GREEN_BTN, width=dp(46))
+        vm_btn.bind(on_press=lambda i: self.start_voice_rec())
+        vm_btn.bind(on_release=lambda i: self.stop_voice_rec())
+        self._vm_mic_btn = vm_btn
+        input_row.add_widget(vm_btn)
+
         # подсказка — только ASCII (без «…»): на части систем глиф «…» в
         # TextInput рисуется как «?»; font_size задаём сразу при создании
         self.msg_input = styled_input(hint_text="Сообщение...",
@@ -4114,6 +4417,10 @@ class ChatViewMixin:
                                         if ok else "Собеседник не подключён")
         except AttributeError:
             pass
+        try:
+            self._vm_mic_btn.disabled = not ok
+        except AttributeError:
+            pass
 
 # ----------------------------------------------------------------------
 # UI: действия пользователя
@@ -4179,6 +4486,88 @@ class ComposeMixin:
             return
         self.msg_input.text = ""
         self.backend.send_text(self.active_key, text)
+
+    # ------------------------------------------------ v2.7.0: ГС
+
+    def start_voice_rec(self, *a):
+        """Зажали кнопку ГС — пошла запись."""
+        if getattr(self, "_vm_rec", None) is not None:
+            return
+        key = self.active_key
+        sess = self.backend.sessions.get(key) if key else None
+        if sess is None or not sess.online:
+            self.set_conn("Собеседник не подключён — ГС не записать", "warn")
+            return
+        st = {"stop": False, "pcm": b"", "dur": 0.0, "err": "",
+              "key": key, "t0": time.time(), "thr": None}
+        thr = threading.Thread(target=vm_record_worker, args=(st,),
+                               daemon=True)
+        st["thr"] = thr
+        self._vm_rec = st
+        thr.start()
+        self._vm_mic_btn.text = "\u23f9"
+        self._vm_tick_ev = Clock.schedule_interval(self._vm_tick, 0.3)
+
+    def _vm_tick(self, dt):
+        st = getattr(self, "_vm_rec", None)
+        if st is None:
+            return
+        btn = getattr(self, "_vm_mic_btn", None)
+        if btn is not None:
+            btn.text = "%d c" % int(time.time() - st["t0"])
+
+    def stop_voice_rec(self, *a):
+        """Отпустили кнопку — стоп записи и отправка."""
+        st = getattr(self, "_vm_rec", None)
+        if st is None:
+            return
+        self._vm_rec = None
+        ev = getattr(self, "_vm_tick_ev", None)
+        if ev is not None:
+            ev.cancel()
+        btn = getattr(self, "_vm_mic_btn", None)
+        if btn is not None:
+            btn.text = "\U0001f399"
+        st["stop"] = True
+        thr = st.get("thr")
+        if thr is not None:
+            thr.join(timeout=2.0)
+        pcm = st.get("pcm") or b""
+        dur = st.get("dur") or (time.time() - st["t0"])
+        if st.get("err"):
+            self.set_conn(st["err"], "bad")
+            return
+        if not pcm or dur < VM_MIN_SEC:
+            self.set_conn("Слишком коротко — ГС не отправлено", "warn")
+            return
+        # DSP как в звонке: чистим гул, выравниваем громкость, мягкий клип
+        try:
+            pcm = HighPassFilter(rate=VM_RATE, cutoff=80.0).process(pcm)
+            pcm = AGC().process(pcm)
+            pcm = soft_clip(pcm)
+        except Exception:
+            pass
+        self.backend.send_voice_msg(st["key"], pcm, dur)
+
+    def play_voice_msg(self, ts):
+        """Тап по пузырю ГС — играем запись с диска."""
+        prev = getattr(self, "_vm_play", None)
+        if prev is not None:
+            prev["stop"] = True
+            thr = prev.get("thr")
+            if thr is not None:
+                thr.join(timeout=1.0)
+            self._vm_play = None
+        path = vm_path(ts)
+        if not os.path.exists(path):
+            self.set_conn("Файл ГС не найден на этом устройстве", "warn")
+            return
+        st = {"stop": False, "path": path, "err": "", "thr": None}
+        thr = threading.Thread(target=vm_play_worker, args=(st,),
+                               daemon=True)
+        st["thr"] = thr
+        self._vm_play = st
+        thr.start()
 
 # ----------------------------------------------------------------------
 # UI: выдвижная панель
