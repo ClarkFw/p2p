@@ -69,7 +69,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "3.1.2"
+VERSION = "3.1.3"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -1944,6 +1944,11 @@ class Scrim(Widget):
                   size=lambda i, s: setattr(i._rect, "size", s))
 
     def on_touch_down(self, touch):
+        # v3.1.3: прокрутка колеса мыши в Kivy приходит как touch
+        # (is_mouse_scrolling, button=scrollup/scrolldown) — раньше она
+        # закрывала модальные окна («Настройки», «Установить фото»).
+        if getattr(touch, "is_mouse_scrolling", False):
+            return False
         if self.cb and self.collide_point(*touch.pos):
             self.cb()
             return True
@@ -5292,12 +5297,54 @@ class DrawerMixin:
                                  height=dp(300),
                                  filters=["*.jpg", "*.jpeg", "*.png",
                                           "*.webp", "*.bmp"])
+        # v3.1.3: навигация — «вверх», «домой» и выбор диска (ПК) / быстрые
+        # папки (Android). Без неё из домашней папки не добраться до других
+        # дисков, а подняться выше стартовой папки вообще невозможно.
+        def _go(p):
+            try:
+                if p and os.path.isdir(p):
+                    fc.path = p
+            except Exception:
+                pass
+
+        nav = BoxLayout(size_hint=(None, 1), spacing=dp(6))
+        nav.bind(minimum_width=nav.setter("width"))
+        hnav = ScrollView(size_hint=(1, None), height=dp(36),
+                          do_scroll_y=False, bar_width=dp(2))
+        hnav.add_widget(nav)
+        nav.add_widget(self._nav_btn("\u2191", GRAY_BTN, lambda i: _go(
+            os.path.dirname(os.path.normpath(str(fc.path))))))
+        nav.add_widget(self._nav_btn("\U0001f3e0", GRAY_BTN,
+                                     lambda i: _go(os.path.expanduser("~"))))
+        places = []
+        try:
+            if hasattr(os, "listdrives"):
+                places = [d for d in os.listdrives() if os.path.isdir(d)]
+        except Exception:
+            places = []
+        if not places and not is_phone():
+            places = [chr(c) + ":\\" for c in range(65, 91)
+                      if os.path.isdir(chr(c) + ":\\")]
+        if not places:
+            places = [d for d in ("/storage/emulated/0/DCIM/Camera",
+                                  "/storage/emulated/0/Pictures",
+                                  "/storage/emulated/0/Download",
+                                  "/storage/emulated/0")
+                      if os.path.isdir(d)]
+        for dr in places:
+            short = dr.rstrip("\\/")
+            if len(short) == 2 and short[1] == ":":
+                label = short            # «C:», «D:», …
+            else:
+                label = os.path.basename(short) or short
+            nav.add_widget(self._nav_btn(label, FIELD,
+                                         lambda i, q=dr: _go(q)))
         row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         row.add_widget(self._modal_btn("Выбрать", ACCENT_BTN,
                                        lambda i: self._pick_avatar_file(fc)))
         row.add_widget(self._modal_btn("Закрыть", GRAY_BTN,
                                        lambda i: self.close_modal()))
-        self._show_modal("Установить фото", [fc, row])
+        self._show_modal("Установить фото", [hnav, fc, row])
 
     def _pick_avatar_file(self, fc):
         sel = list(getattr(fc, "selection", []) or [])
@@ -6428,6 +6475,15 @@ class ModalMixin:
         self._modal_widgets = []
         self.modal_open = False
         self.modal_status = None
+
+    def _nav_btn(self, text, color, cb):
+        """v3.1.3: маленькая кнопка навигации в выборе файла (ширина по тексту)."""
+        b = styled_button(text, color, size_hint=(None, 1),
+                          width=max(dp(40), min(dp(120), dp(16)
+                                  + dp(9) * len(text))),
+                          font_size=dp(13))
+        b.bind(on_release=cb)
+        return b
 
     def _modal_btn(self, text, color, cb):
         b = styled_button(text, color, size_hint=(1, None), height=dp(48),
