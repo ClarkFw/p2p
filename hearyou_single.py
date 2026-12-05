@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.8"
+VERSION = "2.6.9"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4949,6 +4949,14 @@ class CallUiMixin:
                     import PIL.Image as _PIL
                     im = _PIL.open(io.BytesIO(jpeg))
                     im = im.convert("RGBA").transpose(_PIL.FLIP_TOP_BOTTOM)
+                    if not getattr(self, "_vid_ext_logged", False):
+                        self._vid_ext_logged = True
+                        try:
+                            g = im.convert("L")
+                            print("[VID] яркость кадра: min=%s max=%s"
+                                  % g.getextrema())
+                        except Exception:
+                            pass
                     tex = Texture.create(size=im.size, colorfmt="rgba")
                     tex.blit_buffer(im.tobytes(), colorfmt="rgba",
                                     bufferfmt="ubyte")
