@@ -67,7 +67,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.6.4"
+VERSION = "2.6.5"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4889,19 +4889,33 @@ class CallUiMixin:
         img = getattr(self, "_vid_img", None)
         if img is None:
             return
+        tex = None
         try:
             from kivy.core.image import Image as CoreImage
-            img.texture = CoreImage(io.BytesIO(jpeg), ext="jpg",
-                                    nocache=True).texture
-        except Exception:
-            if not getattr(self, "_vid_err_shown", False):
-                self._vid_err_shown = True
-                print("[VID] кадр получен, но не отрисовался")
-                try:
-                    self.set_conn("Кадры видео не отображаются", "warn")
-                except Exception:
-                    pass
-            return
+            tex = CoreImage(io.BytesIO(jpeg), ext="jpg",
+                            nocache=True).texture
+        except Exception as e:
+            # v2.6.5: запасной путь — PIL-декод + сырая rgba-текстура OpenGL
+            # (на Pydroid image-провайдер SDL2 иногда не берёт JPEG из памяти)
+            try:
+                from kivy.graphics.texture import Texture
+                import PIL.Image as _PIL
+                im = _PIL.open(io.BytesIO(jpeg))
+                im = im.convert("RGBA").transpose(_PIL.FLIP_TOP_BOTTOM)
+                tex = Texture.create(size=im.size, colorfmt="rgba")
+                tex.blit_buffer(im.tobytes(), colorfmt="rgba",
+                                bufferfmt="ubyte")
+            except Exception as e2:
+                if not getattr(self, "_vid_err_shown", False):
+                    self._vid_err_shown = True
+                    print("[VID] кадр получен, но не отрисовался: "
+                          "%r / %r" % (e, e2))
+                    try:
+                        self.set_conn("Кадры видео не отображаются", "warn")
+                    except Exception:
+                        pass
+                return
+        img.texture = tex
         if not self._vid_shown:
             self._vid_shown = True
             vbox = getattr(self, "_vid_box", None)
