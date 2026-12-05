@@ -68,7 +68,7 @@ from kivy.uix.widget import Widget
 # HEARYOU — общие константы, пути и утилиты. Обновляется редко.
 
 
-VERSION = "2.9.1"
+VERSION = "2.9.2"
 
 PROTO = "hearyou/v1"
 NICK_RE = re.compile(r"^[a-z0-9_-]{3,20}$")
@@ -4348,6 +4348,18 @@ class LogScroll(ScrollView):
         return super(LogScroll, self).on_touch_down(touch)
 
 
+class _CoverVL(BoxLayout):
+    """v2.9.2: завеса «выбери чат» — пока чат не выбран, закрывает правую
+    панель целиком и перехватывает все касания (ни звонка, ни ввода)."""
+
+    def on_touch_down(self, touch):
+        if self.disabled:
+            return super(_CoverVL, self).on_touch_down(touch)
+        if self.collide_point(*touch.pos):
+            return True
+        return super(_CoverVL, self).on_touch_down(touch)
+
+
 class ChatScreenMixin:
     def build_chat_screen(self):
         root = _RootFL(self)
@@ -4357,10 +4369,13 @@ class ChatScreenMixin:
         # v2.9.0: страница переписки (шапка + лента + ввод).
         # ПК — стоит справа от постоянного сайдбара;
         # телефон — выезжает справа поверх списка чатов.
-        main = BoxLayout(orientation="vertical", size_hint=(None, 1))
-        self.conv_page = main
+        # v2.9.2: обёртка — настоящая переписка + завеса «выбери чат»
+        conv_wrap = FloatLayout(size_hint=(None, 1))
+        self.conv_page = conv_wrap
+        main = BoxLayout(orientation="vertical")
+        conv_wrap.add_widget(main)
         if phone:
-            main.pos = (Window.width, 0)
+            conv_wrap.pos = (Window.width, 0)
 
         # ---- шапка (тёмная панель с тонкой нижней границей)
         header = BoxLayout(size_hint=(1, None),
@@ -4492,6 +4507,29 @@ class ChatScreenMixin:
         self.peer_input = styled_input(hint_text="ник или IP:PORT",
                                        size_hint_y=None, height=dp(48))
         self.peer_input.bind(on_text_validate=lambda i: self.try_connect())
+
+        # ---- v2.9.2: завеса «выбери чат» — видна, пока нет выбранного чата
+        veil = _CoverVL(orientation="vertical")
+        with veil.canvas:
+            Color(*BG)
+            veil._bg = Rectangle(pos=veil.pos, size=veil.size)
+        veil.bind(pos=lambda i, p: setattr(i._bg, "pos", p),
+                  size=lambda i, s: setattr(i._bg, "size", s))
+        vcenter = AnchorLayout()
+        vbox = BoxLayout(orientation="vertical", size_hint=(None, None),
+                         size=(dp(300), dp(150)), spacing=dp(14))
+        vav = AnchorLayout(size_hint=(1, None), height=dp(76))
+        vav.add_widget(avatar_label("HY", dp(76)))
+        vlb = hint_label(
+            ("Выбери чат слева или создай новый\n"
+             "кнопкой «+ Новый чат»") if not phone
+            else "Выбери чат в списке или создай новый\nкнопкой «+»")
+        vbox.add_widget(vav)
+        vbox.add_widget(vlb)
+        vcenter.add_widget(vbox)
+        veil.add_widget(vcenter)
+        conv_wrap.add_widget(veil)
+        self._nochat_veil = veil
 
         # ---- v2.9.0: страница чатов (сайдбар)
         self._build_sidebar(root, phone)
@@ -4689,6 +4727,11 @@ class ChatViewMixin:
         be = self.backend
         sess = be.sessions.get(self.active_key) if self.active_key else None
         ok = sess is not None and sess.online
+        # v2.9.2: чат не выбран — справа завеса, никакого ввода и звонка
+        veil = getattr(self, "_nochat_veil", None)
+        if veil is not None:
+            veil.opacity = 0 if ok else 1
+            veil.disabled = bool(ok)
         self.send_btn.disabled = not ok
         self.send_btn.fill = ACCENT_BTN if ok \
             else (0.1529, 0.1725, 0.2118, 1)
@@ -5063,6 +5106,12 @@ class DrawerMixin:
     def delete_chat(self, key):
         self.close_chat_page()
         self.backend.delete_session(key)
+        # v2.9.2: удалили активный чат — снова «ничего не выбрано»
+        if self.active_key == key:
+            self.active_key = None
+            self.update_title()
+            self.update_send_btn()
+            self.rebuild_messages()
 
     def switch_chat(self, key):
         self.active_key = key
@@ -5132,17 +5181,9 @@ class EventsMixin:
         self.drawer_nick.text = "[b]" + esc(self.backend.my_nick) + "[/b]"
         self.backend.restore_sessions()
         self.refresh_chat_list()
-        # v2.9.1: на ПК сразу открываем последний чат — центр не пустует;
-        # если чатов нет, показываем аккуратную заглушку вместо пустоты
-        if not is_phone() and self.backend.sessions:
-            try:
-                recent = max(self.backend.sessions.values(),
-                             key=lambda s: s.last_active)
-                self.switch_chat(recent.key)
-            except Exception:
-                self.rebuild_messages()
-        else:
-            self.rebuild_messages()
+        # v2.9.2: при старте ничего не открыто — справа завеса «выбери чат»;
+        # звонок и ввод появляются только когда пользователь зашёл в чат
+        self.rebuild_messages()
         self.update_title()
         self.update_send_btn()
         self.set_conn("Сеть готова", "ok")
